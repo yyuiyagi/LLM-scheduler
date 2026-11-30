@@ -1,0 +1,121 @@
+#pragma once
+#include "types.hpp"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <numeric>
+#include <utility>
+#include <vector>
+
+struct StepRes {
+    std::uint32_t Active; // 实际做了多少 token
+    std::uint32_t Slots; // 占用多少位置
+    double Times;
+};
+
+struct DistributionStats {
+    std::uint64_t Samples {0};
+    double Mean {0};
+    double P50 {0};
+    double P90 {0};
+    double P95 {0};
+    double P99 {0};
+    double Max {0};
+};
+
+struct BenchmarkStats {
+    DistributionStats PromptTokens;
+    DistributionStats OutputTokens;
+    DistributionStats TTFT;
+    DistributionStats Latency;
+
+    double ArrivalSpan {0};
+    double Throughput {0}; // completed requests per wall-time unit
+    double SlaPercent {0};
+};
+
+struct Result { // benchmark information
+    std::uint64_t requires {0};
+    std::uint64_t tokens {0};
+    std::uint64_t goodrequires {0}; // satisfy ttft and itl
+
+    double WallTime {0};
+    std::vector<StepRes> Steps;
+    BenchmarkStats benchmark;
+};
+
+inline bool chk(const Request &x, Config Cfg) {
+    if(x.FirstToken - x.Arrival > Cfg.TTFT) return 0;
+    if(x.MaxToken == 1) return 1;
+    return (x.Finish - x.FirstToken) / (x.MaxToken - 1) <= Cfg.ITL;
+}
+
+inline double CalcPercentile(const std::vector<double> &sortedValues,
+    double fraction) {
+    if(sortedValues.empty()) return 0;
+    const auto rank = static_cast<std::size_t>(std::ceil(
+        fraction * static_cast<double>(sortedValues.size())));
+    const std::size_t index = rank == 0 ? 0 : rank - 1;
+    return sortedValues[std::min(index, sortedValues.size() - 1)];
+}
+
+inline DistributionStats CalcDistribution(std::vector<double> values) {
+    DistributionStats stats;
+    if(values.empty()) return stats;
+
+    std::sort(values.begin(), values.end());
+    stats.Samples = values.size();
+    stats.Mean = std::accumulate(values.begin(), values.end(), 0.0) /
+        static_cast<double>(values.size());
+    stats.P50 = CalcPercentile(values, 0.50);
+    stats.P90 = CalcPercentile(values, 0.90);
+    stats.P95 = CalcPercentile(values, 0.95);
+    stats.P99 = CalcPercentile(values, 0.99);
+    stats.Max = values.back();
+    return stats;
+}
+
+inline Result CalcResult(const std::vector<Request> &reqs, double now,
+    std::vector<StepRes> steps, Config Cfg) {
+    Result res;
+    std::vector<double> promptTokens;
+    std::vector<double> outputTokens;
+    std::vector<double> ttft;
+    std::vector<double> latency;
+    promptTokens.reserve(reqs.size());
+    outputTokens.reserve(reqs.size());
+    ttft.reserve(reqs.size());
+    latency.reserve(reqs.size());
+
+    for(const Request &x : reqs) {
+        if(x.Generated == x.MaxToken) {
+            res.requires++; // finish request
+            if(chk(x, Cfg)) res.goodrequires++;
+            promptTokens.push_back(x.PromptLen);
+            outputTokens.push_back(x.MaxToken);
+            ttft.push_back(x.FirstToken - x.Arrival);
+            latency.push_back(x.Finish - x.Arrival);
+        }
+        res.tokens+=x.Generated;
+    }
+
+    res.WallTime = now;
+    res.Steps = std::move(steps);
+    res.benchmark.PromptTokens = CalcDistribution(std::move(promptTokens));
+    res.benchmark.OutputTokens = CalcDistribution(std::move(outputTokens));
+    res.benchmark.TTFT = CalcDistribution(std::move(ttft));
+    res.benchmark.Latency = CalcDistribution(std::move(latency));
+    if(!reqs.empty()) {
+        res.benchmark.ArrivalSpan = reqs.back().Arrival - reqs.front().Arrival;
+    }
+    if(now > 0) {
+        res.benchmark.Throughput =
+            static_cast<double>(res.requires) / now;
+    }
+    if(res.requires > 0) {
+        res.benchmark.SlaPercent =
+            100.0 * static_cast<double>(res.goodrequires) /
+            static_cast<double>(res.requires);
+    }
+    return res;
+}
