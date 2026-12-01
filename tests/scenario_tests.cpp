@@ -54,6 +54,7 @@ void checkCommonInvariants(const std::vector<Request> &requests,
     require(result.tokens == expectedTokens, "generated token count is wrong");
 
     std::uint64_t decodeSteps = 0;
+    std::uint64_t prefillSteps = 0;
     for(std::size_t i = 0; i < requests.size(); ++i) {
         const Request &request = requests[i];
         require(request.Stat == ReqStat::Finished, "request did not finish");
@@ -66,6 +67,9 @@ void checkCommonInvariants(const std::vector<Request> &requests,
         if(request.MaxToken > 1) {
             decodeSteps += request.MaxToken - 1;
         }
+        if(request.MaxToken > 0) {
+            prefillSteps++;
+        }
         if(i > 0) {
             require(requests[i - 1].Arrival <= request.Arrival,
                 "requests are not sorted by arrival");
@@ -73,8 +77,8 @@ void checkCommonInvariants(const std::vector<Request> &requests,
                 "no-batch requests overlapped");
         }
     }
-    require(result.Steps.size() == decodeSteps,
-        "recorded decode step count is wrong");
+    require(result.Steps.size() == decodeSteps + prefillSteps,
+        "recorded prefill/decode step count is wrong");
 
     const double lastFinish =
         requests.empty() ? 0.0 : requests.back().Finish;
@@ -84,10 +88,10 @@ void checkCommonInvariants(const std::vector<Request> &requests,
 void testManualScenario(const std::filesystem::path &dataDirectory) {
     const Config cfg {1, 2.0, 0.2, 0.5, 1000.0, 1000.0};
     std::vector<Request> requests {
-        makeRequest(40, 3.0, 3, 2),
+        makeRequest(40, 3000.0, 3, 2),
         makeRequest(10, 0.0, 2, 3, 2),
-        makeRequest(20, 1.0, 1, 1, 1),
-        makeRequest(30, 1.0, 1, 4, -1),
+        makeRequest(20, 1000.0, 1, 1, 1),
+        makeRequest(30, 1000.0, 1, 4, -1),
     };
     writeCsv(dataDirectory / "manual.csv", requests);
 
@@ -96,8 +100,8 @@ void testManualScenario(const std::filesystem::path &dataDirectory) {
     checkCommonInvariants(requests, result, 10);
 
     const std::uint64_t expectedOrder[] = {10, 20, 30, 40};
-    const double expectedFirstToken[] = {1.0, 5.5, 6.0, 13.5};
-    const double expectedFinish[] = {5.0, 5.5, 12.0, 15.5};
+    const double expectedFirstToken[] = {1.0, 1000.5, 1001.0, 3001.5};
+    const double expectedFinish[] = {5.4, 1000.5, 1007.6, 3003.7};
     for(std::size_t i = 0; i < requests.size(); ++i) {
         require(requests[i].id == expectedOrder[i],
             "stable arrival order changed request order");
@@ -112,9 +116,9 @@ void testManualScenario(const std::filesystem::path &dataDirectory) {
                 std::to_string(expectedFinish[i]) + ", got " +
                 std::to_string(requests[i].Finish));
     }
-    require(near(result.WallTime, 15.5), "manual wall time is wrong");
+    require(near(result.WallTime, 3003.7), "manual wall time is wrong");
     require(result.goodrequires == 4, "manual SLA count is wrong");
-    require(result.Steps.size() == 6, "manual step count is wrong");
+    require(result.Steps.size() == 10, "manual step count is wrong");
 
     const BenchmarkStats &benchmark = result.benchmark;
     require(benchmark.PromptTokens.Samples == 4 &&
@@ -127,15 +131,22 @@ void testManualScenario(const std::filesystem::path &dataDirectory) {
     require(near(benchmark.OutputTokens.P50, 2.0) &&
         near(benchmark.OutputTokens.P99, 4.0),
         "manual output percentiles are wrong");
-    require(near(benchmark.TTFT.P99, 10.5) &&
-        near(benchmark.Latency.P99, 12.5),
+    require(near(benchmark.TTFT.P99, 1.5) &&
+        near(benchmark.Latency.P50, 3.7) &&
+        near(benchmark.Latency.P99, 7.6),
         "manual latency percentiles are wrong");
-    require(near(benchmark.ArrivalSpan, 3.0) &&
-        near(benchmark.Throughput, 4.0 / 15.5) &&
+    require(near(benchmark.ArrivalSpan, 3000.0) &&
+        near(benchmark.Throughput, 4000.0 / 3003.7) &&
         near(benchmark.SlaPercent, 100.0),
         "manual aggregate benchmark is wrong");
+    require(near(benchmark.PrefillTime, 3.5) &&
+        near(benchmark.DecodeTime, 13.2) &&
+        near(benchmark.BusyTime, 16.7) &&
+        near(benchmark.PrefillPercent, 100.0 * 3.5 / 16.7) &&
+        near(benchmark.PrefillWallPercent, 100.0 * 3.5 / 3003.7),
+        "manual prefill statistics are wrong");
 
-    std::cout << "[PASS] manual: 4 requests, 10 tokens, wall=15.500, "
+    std::cout << "[PASS] manual: 4 requests, 10 tokens, wall=3003.700 ms, "
                  "completed=4\n";
 }
 
@@ -152,7 +163,7 @@ std::vector<Request> generatePoissonLongTail(std::uint32_t count,
     requests.reserve(count);
     double arrival = 0.0;
     for(std::uint32_t i = 0; i < count; ++i) {
-        arrival += interArrival(generator);
+        arrival += interArrival(generator) * 1000.0;
         const auto prompt = static_cast<std::uint32_t>(std::clamp(
             std::llround(promptDistribution(generator)), 1LL, 4096LL));
         const auto maxToken = static_cast<std::uint32_t>(std::clamp(
@@ -165,7 +176,7 @@ std::vector<Request> generatePoissonLongTail(std::uint32_t count,
 
 void testPoissonLongTailScenario(const std::filesystem::path &dataDirectory) {
     constexpr std::uint32_t requestCount = 2000;
-    const Config cfg {32, 0.03, 0.003, 0.006, 0.2, 0.1};
+    const Config cfg = CFG;
     std::vector<Request> requests =
         generatePoissonLongTail(requestCount, 20261130U);
     writeCsv(dataDirectory / "poisson_long_tail.csv", requests);
@@ -188,7 +199,7 @@ void testPoissonLongTailScenario(const std::filesystem::path &dataDirectory) {
     std::cout << std::fixed << std::setprecision(3);
     std::cout << "[PASS] poisson-long-tail: requests=" << requestCount
               << ", seed=20261130, arrival_rate=2/s"
-              << ", arrival_span=" << benchmark.ArrivalSpan << "s\n";
+              << ", arrival_span=" << benchmark.ArrivalSpan << "ms\n";
     std::cout << "       prompt p50/p99/max="
               << benchmark.PromptTokens.P50 << '/'
               << benchmark.PromptTokens.P99 << '/'
@@ -198,11 +209,11 @@ void testPoissonLongTailScenario(const std::filesystem::path &dataDirectory) {
               << benchmark.OutputTokens.P99 << '/'
               << benchmark.OutputTokens.Max << "\n";
     std::cout << "       ttft p50/p99=" << benchmark.TTFT.P50 << '/'
-              << benchmark.TTFT.P99 << "s, response p50/p99/max="
+              << benchmark.TTFT.P99 << "ms, response p50/p99/max="
               << benchmark.Latency.P50 << '/'
               << benchmark.Latency.P99 << '/'
-              << benchmark.Latency.Max << "s\n";
-    std::cout << "       wall=" << result.WallTime << "s, tokens="
+              << benchmark.Latency.Max << "ms\n";
+    std::cout << "       wall=" << result.WallTime << "ms, tokens="
               << result.tokens << ", throughput=" << benchmark.Throughput
               << " req/s, SLA=" << benchmark.SlaPercent << "%\n";
 }
@@ -248,8 +259,8 @@ void testExtremeScenario(const std::filesystem::path &dataDirectory) {
         extremeLengths[1].Generated == 100000 &&
         extremeLengths[2].Generated == 0,
         "zero/large length handling is wrong");
-    require(lengthResult.Steps.size() == 99999,
-        "extreme decode step count is wrong");
+    require(lengthResult.Steps.size() == 100001,
+        "extreme prefill/decode step count is wrong");
 
     std::vector<Request> resetProbe {
         makeRequest(1, 0.0, 0, 32),
@@ -263,9 +274,9 @@ void testExtremeScenario(const std::filesystem::path &dataDirectory) {
     std::cout << "[PASS] extreme: burst=" << burstSize
               << " at t=0, max_prompt=UINT32_MAX, decode=100000, "
                  "max_token=0, wall="
-              << lengthResult.WallTime << "s\n";
+              << lengthResult.WallTime << "ms\n";
     std::cout << "       burst wall=" << burstResult.WallTime
-              << "s, steps=" << burstResult.Steps.size()
+              << "ms, steps=" << burstResult.Steps.size()
               << ", cross-run step reset=ok\n";
 }
 

@@ -8,9 +8,9 @@
 #include <vector>
 
 struct StepRes {
-    std::uint32_t Active; // 实际做了多少 token
+    std::uint32_t Active; // decoded tokens; 0 marks a prefill step
     std::uint32_t Slots; // 占用多少位置
-    double Times;
+    double Times; // milliseconds
 };
 
 struct DistributionStats {
@@ -29,9 +29,14 @@ struct BenchmarkStats {
     DistributionStats TTFT;
     DistributionStats Latency;
 
-    double ArrivalSpan {0};
-    double Throughput {0}; // completed requests per wall-time unit
+    double ArrivalSpan {0}; // milliseconds
+    double Throughput {0}; // completed requests per second
     double SlaPercent {0};
+    double PrefillTime {0}; // milliseconds, summed from Active==0 steps
+    double DecodeTime {0}; // milliseconds, summed from Active>0 steps
+    double BusyTime {0}; // prefill time + decode time, in milliseconds
+    double PrefillPercent {0}; // percentage of BusyTime spent in prefill
+    double PrefillWallPercent {0}; // percentage of WallTime spent in prefill
 };
 
 struct Result { // benchmark information
@@ -46,7 +51,7 @@ struct Result { // benchmark information
 
 inline bool chk(const Request &x, Config Cfg) {
     if(x.FirstToken - x.Arrival > Cfg.TTFT) return 0;
-    if(x.MaxToken == 1) return 1;
+    if(x.MaxToken <= 1) return 1;
     return (x.Finish - x.FirstToken) / (x.MaxToken - 1) <= Cfg.ITL;
 }
 
@@ -110,12 +115,31 @@ inline Result CalcResult(const std::vector<Request> &reqs, double now,
     }
     if(now > 0) {
         res.benchmark.Throughput =
-            static_cast<double>(res.requires) / now;
+            1000.0 * static_cast<double>(res.requires) / now;
     }
     if(res.requires > 0) {
         res.benchmark.SlaPercent =
             100.0 * static_cast<double>(res.goodrequires) /
             static_cast<double>(res.requires);
+    }
+
+    for(const StepRes &step : res.Steps) {
+        if(step.Active == 0) {
+            res.benchmark.PrefillTime += step.Times;
+        }
+        else {
+            res.benchmark.DecodeTime += step.Times;
+        }
+    }
+    res.benchmark.BusyTime =
+        res.benchmark.PrefillTime + res.benchmark.DecodeTime;
+    if(res.benchmark.BusyTime > 0) {
+        res.benchmark.PrefillPercent =
+            100.0 * res.benchmark.PrefillTime / res.benchmark.BusyTime;
+    }
+    if(res.WallTime > 0) {
+        res.benchmark.PrefillWallPercent =
+            100.0 * res.benchmark.PrefillTime / res.WallTime;
     }
     return res;
 }

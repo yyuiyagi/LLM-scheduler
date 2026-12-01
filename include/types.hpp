@@ -19,11 +19,11 @@ struct Request {
 
 struct Config {
     std::int32_t MaxBatch;
-    double BaseTime; // read model
-    double SeqTime; // per token
-    double PrefillTime; // pertoken
-    double TTFT; // Time to First Token
-    double ITL; // Inter Token latency
+    double BaseTime; // milliseconds per decode step
+    double SeqTime; // additional milliseconds per active sequence
+    double PrefillTime; // milliseconds per prompt token
+    double TTFT; // TTFT SLA in milliseconds
+    double ITL; // average inter-token latency SLA in milliseconds
 };
 
 const Config CFG = {32, 5.0, 0.15, 0.02, 200, 50};

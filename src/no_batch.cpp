@@ -4,7 +4,7 @@
 Result Nobatch::run(std::vector<Request> &reqs, Config Cfg){
     Steps.clear();
     std::stable_sort(reqs.begin(), reqs.end(),
-        [&](Request x, Request y) {return x.Arrival < y.Arrival; });
+        [&](const Request &x, const Request &y) {return x.Arrival < y.Arrival; });
 
     double now = 0;
     for(Request &x : reqs) {
@@ -16,15 +16,17 @@ Result Nobatch::run(std::vector<Request> &reqs, Config Cfg){
         }
         if(x.Arrival > now) now = x.Arrival;
         now += x.PromptLen * Cfg.PrefillTime; // prefill generate first token
+        Steps.push_back({0, 0, x.PromptLen * Cfg.PrefillTime});
 
         x.FirstToken = now;
         x.Generated = 1;
         x.Stat = ReqStat::Decoding;
 
         while(x.Generated < x.MaxToken) {
-            now += Cfg.BaseTime;
+            double T = Cfg.BaseTime + Cfg.SeqTime;
+            now += T;
             x.Generated++;
-            Steps.push_back({1, 1, Cfg.BaseTime});
+            Steps.push_back({1, 1, T});
         }
 
         x.Finish = now;

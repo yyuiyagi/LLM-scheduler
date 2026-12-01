@@ -45,6 +45,8 @@ void checkCompletedWorkload(const std::vector<Request> &original,
 
     std::uint64_t expectedTokens = 0;
     std::uint64_t expectedDecodeTokens = 0;
+    std::uint64_t expectedPrefillSteps = 0;
+    double expectedPrefillTime = 0;
     double maxFinish = 0;
     for(const Request &before : original) {
         const Request &after = findById(scheduled, before.id);
@@ -62,22 +64,45 @@ void checkCompletedWorkload(const std::vector<Request> &original,
         if(after.MaxToken > 1) {
             expectedDecodeTokens += after.MaxToken - 1;
         }
+        if(after.MaxToken > 0) {
+            expectedPrefillSteps++;
+            expectedPrefillTime += after.PromptLen * cfg.PrefillTime;
+        }
         maxFinish = std::max(maxFinish, after.Finish);
     }
 
     std::uint64_t stepTokens = 0;
+    std::uint64_t prefillSteps = 0;
     for(const StepRes &step : result.Steps) {
-        require(step.Active > 0, "recorded an empty decode step");
-        require(step.Active <= static_cast<std::uint32_t>(cfg.MaxBatch),
-            "batch exceeded MaxBatch");
-        require(step.Slots == static_cast<std::uint32_t>(cfg.MaxBatch),
-            "step slot count is wrong");
-        stepTokens += step.Active;
+        if(step.Active == 0) {
+            prefillSteps++;
+            require(step.Slots == 0, "prefill step has allocated slots");
+        }
+        else {
+            require(step.Active <= static_cast<std::uint32_t>(cfg.MaxBatch),
+                "batch exceeded MaxBatch");
+            require(step.Slots == static_cast<std::uint32_t>(cfg.MaxBatch),
+                "decode step slot count is wrong");
+            stepTokens += step.Active;
+        }
     }
+    require(prefillSteps == expectedPrefillSteps,
+        "recorded prefill step count is wrong");
     require(stepTokens == expectedDecodeTokens,
         "step token count does not match decoded tokens");
     require(result.tokens == expectedTokens, "result token count is wrong");
     require(near(result.WallTime, maxFinish), "wall time is wrong");
+    require(near(result.benchmark.PrefillTime, expectedPrefillTime),
+        "benchmark prefill time is wrong");
+    require(near(result.benchmark.BusyTime,
+            result.benchmark.PrefillTime + result.benchmark.DecodeTime),
+        "benchmark busy time is wrong");
+    if(result.benchmark.BusyTime > 0) {
+        require(near(result.benchmark.PrefillPercent,
+                100.0 * result.benchmark.PrefillTime /
+                    result.benchmark.BusyTime),
+            "benchmark prefill percentage is wrong");
+    }
     require(result.benchmark.TTFT.Samples == scheduled.size() &&
         result.benchmark.Latency.Samples == scheduled.size(),
         "benchmark sample count is wrong");
@@ -107,8 +132,12 @@ void testBatchTimelineAndFifo() {
         "third request timeline is wrong");
     require(second.FirstToken < third.FirstToken,
         "equal-priority requests are not FIFO");
-    require(result.Steps.size() == 2 &&
-        result.Steps[0].Active == 2 && result.Steps[1].Active == 2,
+    require(result.Steps.size() == 5 &&
+        result.Steps[0].Active == 0 &&
+        result.Steps[1].Active == 0 &&
+        result.Steps[2].Active == 2 &&
+        result.Steps[3].Active == 0 &&
+        result.Steps[4].Active == 2,
         "batched decode rounds are wrong");
 
     std::cout << "[PASS] queue-batch timeline/FIFO\n";
@@ -138,9 +167,9 @@ void testPriorityOrder() {
 std::vector<Request> oneBatchFixture() {
     return {
         makeRequest(1, 0.0, 2, 3),
-        makeRequest(2, 5.0, 1, 2),
-        makeRequest(3, 10.0, 1, 2),
-        makeRequest(4, 15.0, 3, 4),
+        makeRequest(2, 5000.0, 1, 2),
+        makeRequest(3, 10000.0, 1, 2),
+        makeRequest(4, 15000.0, 3, 4),
     };
 }
 
@@ -182,15 +211,19 @@ void testMaxTokenOneDoesNotDecode() {
     std::vector<Request> requests {
         makeRequest(1, 0.0, 2, 1),
         makeRequest(2, 0.0, 4, 1),
-        makeRequest(3, 5.0, 1, 1),
+        makeRequest(3, 5000.0, 1, 1),
     };
     const std::vector<Request> original = requests;
 
     QueueBatch scheduler;
     const Result result = scheduler.run(requests, cfg);
     checkCompletedWorkload(original, requests, result, cfg);
-    require(result.Steps.empty(), "MaxToken=1 requests entered decoding");
-    require(near(result.WallTime, 5.25),
+    require(result.Steps.size() == 3,
+        "MaxToken=1 prefill step count is wrong");
+    require(std::all_of(result.Steps.begin(), result.Steps.end(),
+            [](const StepRes &step) { return step.Active == 0; }),
+        "MaxToken=1 requests entered decoding");
+    require(near(result.WallTime, 5000.25),
         "MaxToken=1 wall time is wrong");
 
     std::cout << "[PASS] queue-batch MaxToken=1 completion\n";
@@ -200,7 +233,7 @@ void testZeroToken() {
     const Config cfg {2, 1.0, 0.0, 0.1, 100.0, 100.0};
     std::vector<Request> requests {
         makeRequest(1, 0.0, 10, 2),
-        makeRequest(2, 0.5, 0, 0),
+        makeRequest(2, 500.0, 0, 0),
     };
     const double originalArrival = requests[1].Arrival;
 
@@ -226,9 +259,9 @@ void testEqualPriorityFifo() {
     const Config cfg {2, 1.0, 0.0, 0.5, 100.0, 100.0};
     std::vector<Request> requests {
         makeRequest(1, 0.0, 10, 1),
-        makeRequest(2, 0.2, 1, 2),
-        makeRequest(3, 0.5, 1, 2),
-        makeRequest(4, 0.8, 1, 2),
+        makeRequest(2, 200.0, 1, 2),
+        makeRequest(3, 500.0, 1, 2),
+        makeRequest(4, 800.0, 1, 2),
     };
 
     QueueBatch scheduler;
@@ -258,7 +291,7 @@ std::vector<Request> generateRandomWorkload(std::uint32_t count,
     requests.reserve(count);
     double arrival = 0.0;
     for(std::uint32_t i = 0; i < count; ++i) {
-        arrival += interArrival(generator);
+        arrival += interArrival(generator) * 1000.0;
         requests.push_back(makeRequest(i + 1, arrival,
             promptDistribution(generator), outputDistribution(generator),
             priorityDistribution(generator)));

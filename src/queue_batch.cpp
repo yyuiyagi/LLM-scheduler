@@ -14,16 +14,19 @@ struct cmp { // priority 小的优先
 Result QueueBatch::run(std::vector<Request> &reqs, Config Cfg){
     Steps.clear();
     std::stable_sort(reqs.begin(), reqs.end(),
-        [&](Request x, Request y) {return x.Arrival < y.Arrival; });
+        [&](const Request &x, const Request &y) {return x.Arrival < y.Arrival; });
     
-    int n = reqs.size(), m = Cfg.MaxBatch, i = 0;
+    const std::size_t n = reqs.size();
+    const std::size_t m = static_cast<std::size_t>(
+        std::max(1, Cfg.MaxBatch));
+    std::size_t i = 0;
     double now = 0;
     std::priority_queue<Request*, std::vector<Request*>, cmp> waiting_queue;
 
     while(i < n || waiting_queue.size() || Batch.size()) {
         while(i < n && reqs[i].Arrival <= now) {
             if(reqs[i].MaxToken == 0) {
-                reqs[i].FirstToken = reqs[i].Finish = now;
+                reqs[i].FirstToken = reqs[i].Finish = reqs[i].Arrival;
                 reqs[i].Stat = ReqStat::Finished;
                 i++;
                 continue;
@@ -43,6 +46,7 @@ Result QueueBatch::run(std::vector<Request> &reqs, Config Cfg){
             it -> FirstToken = now;
             it -> Generated = 1;
             it -> Stat = ReqStat::Decoding;
+            Steps.push_back({0, 0, it -> PromptLen * Cfg.PrefillTime});
 
             if(it -> MaxToken == 1) { // finish
                 it -> Stat = ReqStat::Finished;
@@ -54,7 +58,8 @@ Result QueueBatch::run(std::vector<Request> &reqs, Config Cfg){
             continue; // prefill 之后可能有优先级更高的进 waiting queue
         }
 
-        now += Cfg.BaseTime;
+        double T = Cfg.BaseTime + Batch.size() * Cfg.SeqTime;
+        now += T;
         std::vector<Request*> tmp;
         for(auto it : Batch) {
             it -> Generated++;
@@ -64,8 +69,9 @@ Result QueueBatch::run(std::vector<Request> &reqs, Config Cfg){
             }
             else tmp.push_back(it);
         }
-        Steps.push_back((StepRes){Batch.size(), m, Cfg.BaseTime});
-        Batch = tmp;
+        Steps.push_back({static_cast<std::uint32_t>(Batch.size()),
+            static_cast<std::uint32_t>(m), T});
+        Batch.swap(tmp);
     }
     return CalcResult(reqs, now, Steps, Cfg);
 }
