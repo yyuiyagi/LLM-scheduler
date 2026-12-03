@@ -1,7 +1,7 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="1100" height="650" viewBox="0 0 1100 650">
 <rect width="1100" height="650" fill="#f8fafc"/>
-<text x="550" y="38" text-anchor="middle" font-family="sans-serif" font-size="24" font-weight="700" fill="#0f172a">Poisson + long-tail: completion wall time</text>
-<text x="550" y="64" text-anchor="middle" font-family="sans-serif" font-size="14" fill="#475569">2,000 requests, identical request lengths, seed 20261130</text>
+<text x="550" y="38" text-anchor="middle" font-family="sans-serif" font-size="24" font-weight="700" fill="#0f172a">KV cache + chunked prefill: completion wall time</text>
+<text x="550" y="64" text-anchor="middle" font-family="sans-serif" font-size="14" fill="#475569">Poisson + long-tail, 2,000 requests, seed 20261130</text>
 <line x1="100" y1="540" x2="1040" y2="540" stroke="#cbd5e1" stroke-width="1"/>
 <text x="86" y="545" text-anchor="end" font-family="sans-serif" font-size="13" fill="#475569">0</text>
 <line x1="100" y1="450" x2="1040" y2="450" stroke="#cbd5e1" stroke-width="1"/>
@@ -28,20 +28,20 @@
 <text x="852" y="568" text-anchor="middle" font-family="sans-serif" font-size="13" fill="#334155">4</text>
 <line x1="1040" y1="540" x2="1040" y2="547" stroke="#475569" stroke-width="1"/>
 <text x="1040" y="568" text-anchor="middle" font-family="sans-serif" font-size="13" fill="#334155">8</text>
-<polyline points="100,135.184 288,337.579 476,436.693 664,439.463 852,439.65 1040,439.657" fill="none" stroke="#2563eb" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="100" cy="135.184" r="6" fill="#f8fafc" stroke="#2563eb" stroke-width="3"/>
-<circle cx="288" cy="337.579" r="6" fill="#f8fafc" stroke="#2563eb" stroke-width="3"/>
-<circle cx="476" cy="436.693" r="6" fill="#f8fafc" stroke="#2563eb" stroke-width="3"/>
-<circle cx="664" cy="439.463" r="6" fill="#f8fafc" stroke="#2563eb" stroke-width="3"/>
-<circle cx="852" cy="439.65" r="6" fill="#f8fafc" stroke="#2563eb" stroke-width="3"/>
-<circle cx="1040" cy="439.657" r="6" fill="#f8fafc" stroke="#2563eb" stroke-width="3"/>
-<polyline points="100,135.184 288,337.579 476,438.776 664,489.373 852,514.599 1040,527.163" fill="none" stroke="#dc2626" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="100" cy="135.184" r="6" fill="#f8fafc" stroke="#dc2626" stroke-width="3"/>
-<circle cx="288" cy="337.579" r="6" fill="#f8fafc" stroke="#dc2626" stroke-width="3"/>
-<circle cx="476" cy="438.776" r="6" fill="#f8fafc" stroke="#dc2626" stroke-width="3"/>
-<circle cx="664" cy="489.373" r="6" fill="#f8fafc" stroke="#dc2626" stroke-width="3"/>
-<circle cx="852" cy="514.599" r="6" fill="#f8fafc" stroke="#dc2626" stroke-width="3"/>
-<circle cx="1040" cy="527.163" r="6" fill="#f8fafc" stroke="#dc2626" stroke-width="3"/>
+<polyline points="100,135.181 288,337.575 476,429.56 664,430.865 852,431.003 1040,431.01" fill="none" stroke="#2563eb" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="100" cy="135.181" r="6" fill="#f8fafc" stroke="#2563eb" stroke-width="3"/>
+<circle cx="288" cy="337.575" r="6" fill="#f8fafc" stroke="#2563eb" stroke-width="3"/>
+<circle cx="476" cy="429.56" r="6" fill="#f8fafc" stroke="#2563eb" stroke-width="3"/>
+<circle cx="664" cy="430.865" r="6" fill="#f8fafc" stroke="#2563eb" stroke-width="3"/>
+<circle cx="852" cy="431.003" r="6" fill="#f8fafc" stroke="#2563eb" stroke-width="3"/>
+<circle cx="1040" cy="431.01" r="6" fill="#f8fafc" stroke="#2563eb" stroke-width="3"/>
+<polyline points="100,135.181 288,337.575 476,438.772 664,489.362 852,514.562 1040,523.786" fill="none" stroke="#dc2626" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="100" cy="135.181" r="6" fill="#f8fafc" stroke="#dc2626" stroke-width="3"/>
+<circle cx="288" cy="337.575" r="6" fill="#f8fafc" stroke="#dc2626" stroke-width="3"/>
+<circle cx="476" cy="438.772" r="6" fill="#f8fafc" stroke="#dc2626" stroke-width="3"/>
+<circle cx="664" cy="489.362" r="6" fill="#f8fafc" stroke="#dc2626" stroke-width="3"/>
+<circle cx="852" cy="514.562" r="6" fill="#f8fafc" stroke="#dc2626" stroke-width="3"/>
+<circle cx="1040" cy="523.786" r="6" fill="#f8fafc" stroke="#dc2626" stroke-width="3"/>
 <line x1="700" y1="82" x2="738" y2="82" stroke="#2563eb" stroke-width="4"/>
 <text x="748" y="87" font-family="sans-serif" font-size="14" fill="#0f172a">No-batch</text>
 <line x1="850" y1="82" x2="888" y2="82" stroke="#dc2626" stroke-width="4"/>

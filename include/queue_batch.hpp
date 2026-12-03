@@ -8,5 +8,4 @@ struct QueueBatch {
     
     private:
         std::vector<StepRes> Steps;
-        std::vector<Request*> Batch;
 };

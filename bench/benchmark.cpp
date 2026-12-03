@@ -42,7 +42,7 @@ struct BenchmarkSummary {
 Request makeRequest(std::uint64_t id, double arrival, std::uint32_t prompt,
     std::uint32_t maxToken) {
     return {id, prompt, maxToken, 0, 0, arrival, 0.0, 0.0,
-        ReqStat::Waiting};
+        ReqStat::Waiting, {}};
 }
 
 std::vector<Request> generateWorkload(double arrivalRate) {
@@ -100,12 +100,12 @@ void validateResult(const std::string &name, const Result &result,
     const std::vector<Request> &requests, const Config &cfg) {
     std::uint64_t expectedTokens = 0;
     std::uint64_t expectedDecodeTokens = 0;
-    std::uint64_t expectedPrefillSteps = 0;
+    std::uint64_t expectedPrefillTokens = 0;
     double expectedPrefillTime = 0;
     for(const Request &request : requests) {
         expectedTokens += request.MaxToken;
         if(request.MaxToken > 0) {
-            expectedPrefillSteps++;
+            expectedPrefillTokens += request.PromptLen;
             expectedPrefillTime += request.PromptLen * cfg.PrefillTime;
         }
         if(request.MaxToken > 1) {
@@ -113,7 +113,7 @@ void validateResult(const std::string &name, const Result &result,
         }
     }
 
-    if(result.requires != requests.size()) {
+    if(result.completed != requests.size()) {
         throw std::runtime_error(name + " did not complete all requests");
     }
     if(result.tokens != expectedTokens) {
@@ -125,30 +125,46 @@ void validateResult(const std::string &name, const Result &result,
     }
 
     std::uint64_t decodedTokens = 0;
-    std::uint64_t prefillSteps = 0;
+    std::uint64_t prefillTokens = 0;
+    double computedKvLoadTime = 0;
+    double computedKvComputeTime = 0;
+    std::uint64_t peakResidentKvBlocks = 0;
     for(const StepRes &step : result.Steps) {
         if(step.Times < 0) {
             throw std::runtime_error(name + " recorded negative step time");
         }
+        if(step.PrefillTime < 0 || step.KvLoadTime < 0 ||
+            step.KvComputeTime < 0 ||
+            step.Times + 1e-9 < step.PrefillTime) {
+            throw std::runtime_error(name + " recorded invalid cost breakdown");
+        }
+        if(cfg.KvBlockCapacity > 0 &&
+            step.ResidentKvBlocks > cfg.KvBlockCapacity) {
+            throw std::runtime_error(name + " exceeded KV block capacity");
+        }
+        computedKvLoadTime += step.KvLoadTime;
+        computedKvComputeTime += step.KvComputeTime;
+        peakResidentKvBlocks =
+            std::max(peakResidentKvBlocks, step.ResidentKvBlocks);
+        prefillTokens += step.PrefillTokens;
+        if(step.Slots == 0 ||
+            step.Slots > static_cast<std::uint32_t>(cfg.MaxBatch) ||
+            step.Active > step.Slots) {
+            throw std::runtime_error(name + " step slots are invalid");
+        }
         if(step.Active == 0) {
-            if(step.Slots != 0) {
-                throw std::runtime_error(name + " prefill step has slots");
+            if(step.PrefillTokens == 0) {
+                throw std::runtime_error(name + " recorded an empty step");
             }
-            prefillSteps++;
             continue;
         }
         if(step.Active > static_cast<std::uint32_t>(cfg.MaxBatch)) {
             throw std::runtime_error(name + " exceeded MaxBatch");
         }
-        if(step.Slots == 0 ||
-            step.Slots > static_cast<std::uint32_t>(cfg.MaxBatch) ||
-            step.Active > step.Slots) {
-            throw std::runtime_error(name + " decode step slots are invalid");
-        }
         decodedTokens += step.Active;
     }
-    if(prefillSteps != expectedPrefillSteps) {
-        throw std::runtime_error(name + " prefill step count is inconsistent");
+    if(prefillTokens != expectedPrefillTokens) {
+        throw std::runtime_error(name + " prefill token count is inconsistent");
     }
     if(decodedTokens != expectedDecodeTokens) {
         throw std::runtime_error(name + " decode step count is inconsistent");
@@ -157,6 +173,13 @@ void validateResult(const std::string &name, const Result &result,
     if(std::abs(result.benchmark.PrefillTime - expectedPrefillTime) >
         1e-9 * timeScale) {
         throw std::runtime_error(name + " prefill time is inconsistent");
+    }
+    if(std::abs(result.benchmark.KvLoadTime - computedKvLoadTime) >
+            1e-9 * std::max(1.0, computedKvLoadTime) ||
+        std::abs(result.benchmark.KvComputeTime - computedKvComputeTime) >
+            1e-9 * std::max(1.0, computedKvComputeTime) ||
+        result.benchmark.PeakResidentKvBlocks != peakResidentKvBlocks) {
+        throw std::runtime_error(name + " KV benchmark accounting is inconsistent");
     }
 }
 
@@ -202,6 +225,15 @@ void printMetrics(const std::string &name, const Result &result) {
               << stats.PrefillPercent << "% busy, "
               << stats.PrefillWallPercent << "% wall)"
               << " decode=" << stats.DecodeTime << "ms"
+              << " kv_load=" << stats.KvLoadTime << "ms"
+              << " kv_compute=" << stats.KvComputeTime << "ms"
+              << " kv_work=" << stats.KvTimePercent << "%"
+              << " kv_step_peak=" << stats.PeakDecodeKvBlocksPerStep
+              << " blocks"
+              << " kv_peak=" << stats.PeakResidentKvBlocks << '/'
+              << stats.KvBlockCapacity << " blocks"
+              << " prefill_chunks=" << stats.PrefillChunks
+              << " preemptions=" << result.preemptions
               << " decode_rounds=" << decodeStepCount(result)
               << " mean_batch=" << meanActiveBatch(result)
               << " max_batch=" << maxActiveTokens(result)
@@ -209,7 +241,7 @@ void printMetrics(const std::string &name, const Result &result) {
 }
 
 void writeSweepCsv(const std::filesystem::path &path,
-    const std::vector<BenchmarkSummary> &summaries) {
+    const std::vector<BenchmarkSummary> &summaries, const Config &cfg) {
     std::ofstream output(path);
     if(!output) {
         throw std::runtime_error("cannot create " + path.string());
@@ -230,11 +262,22 @@ void writeSweepCsv(const std::filesystem::path &path,
               "no_batch_prefill_ms,queue_batch_prefill_ms,"
               "no_batch_decode_ms,queue_batch_decode_ms,"
               "no_batch_prefill_percent,queue_batch_prefill_percent,"
-              "no_batch_prefill_wall_percent,"
-              "queue_batch_prefill_wall_percent,"
+              "no_batch_prefill_wall_percent,queue_batch_prefill_wall_percent,"
               "no_batch_decode_rounds,queue_batch_decode_rounds,"
               "no_batch_mean_batch,queue_batch_mean_batch,"
-              "no_batch_max_batch,queue_batch_max_batch\n";
+              "no_batch_max_batch,queue_batch_max_batch,"
+              "no_batch_kv_load_ms,queue_batch_kv_load_ms,"
+              "no_batch_kv_compute_ms,queue_batch_kv_compute_ms,"
+              "no_batch_kv_time_percent,"
+              "queue_batch_kv_time_percent,"
+              "no_batch_peak_kv_blocks_per_step,"
+              "queue_batch_peak_kv_blocks_per_step,"
+              "no_batch_peak_kv_blocks,queue_batch_peak_kv_blocks,"
+              "kv_block_size,kv_block_capacity,"
+              "max_prefill_tokens_per_step,"
+              "no_batch_prefill_chunks,queue_batch_prefill_chunks,"
+              "no_batch_preemptions,queue_batch_preemptions,"
+              "no_batch_rejected,queue_batch_rejected\n";
     output << std::fixed << std::setprecision(3);
     for(const BenchmarkSummary &summary : summaries) {
         const Result &noBatch = summary.NoBatch;
@@ -278,7 +321,26 @@ void writeSweepCsv(const std::filesystem::path &path,
                << meanActiveBatch(noBatch) << ','
                << meanActiveBatch(queueBatch) << ','
                << maxActiveTokens(noBatch) << ','
-               << maxActiveTokens(queueBatch) << '\n';
+               << maxActiveTokens(queueBatch) << ','
+               << noBatch.benchmark.KvLoadTime << ','
+               << queueBatch.benchmark.KvLoadTime << ','
+               << noBatch.benchmark.KvComputeTime << ','
+               << queueBatch.benchmark.KvComputeTime << ','
+               << noBatch.benchmark.KvTimePercent << ','
+               << queueBatch.benchmark.KvTimePercent << ','
+               << noBatch.benchmark.PeakDecodeKvBlocksPerStep << ','
+               << queueBatch.benchmark.PeakDecodeKvBlocksPerStep << ','
+               << noBatch.benchmark.PeakResidentKvBlocks << ','
+               << queueBatch.benchmark.PeakResidentKvBlocks << ','
+               << queueBatch.benchmark.KvBlockSize << ','
+               << queueBatch.benchmark.KvBlockCapacity << ','
+               << cfg.MaxPrefillTokensPerStep << ','
+               << noBatch.benchmark.PrefillChunks << ','
+               << queueBatch.benchmark.PrefillChunks << ','
+               << noBatch.preemptions << ','
+               << queueBatch.preemptions << ','
+               << noBatch.rejected << ','
+               << queueBatch.rejected << '\n';
     }
 }
 
@@ -316,10 +378,10 @@ void writeSweepSvg(const std::filesystem::path &path,
     output << "<text x=\"550\" y=\"38\" text-anchor=\"middle\" "
               "font-family=\"sans-serif\" font-size=\"24\" "
               "font-weight=\"700\" fill=\"#0f172a\">"
-              "Poisson + long-tail: completion wall time</text>\n";
+              "KV cache + chunked prefill: completion wall time</text>\n";
     output << "<text x=\"550\" y=\"64\" text-anchor=\"middle\" "
               "font-family=\"sans-serif\" font-size=\"14\" fill=\"#475569\">"
-              "2,000 requests, identical request lengths, seed 20261130"
+              "Poisson + long-tail, 2,000 requests, seed 20261130"
               "</text>\n";
 
     for(int i = 0; i <= 5; ++i) {
@@ -361,8 +423,7 @@ void writeSweepSvg(const std::filesystem::path &path,
             (wallMilliseconds / kMillisecondsPerSecond) /
                 maxWallSeconds * (bottom - top);
     };
-    const auto writeSeries = [&](const std::string &color,
-        const std::string &label, auto member) {
+    const auto writeSeries = [&](const std::string &color, auto member) {
         std::ostringstream points;
         for(std::size_t i = 0; i < summaries.size(); ++i) {
             const double y = yForWall(
@@ -381,11 +442,10 @@ void writeSweepSvg(const std::filesystem::path &path,
                    << y << "\" r=\"6\" fill=\"#f8fafc\" stroke=\""
                    << color << "\" stroke-width=\"3\"/>\n";
         }
-        (void)label;
     };
 
-    writeSeries("#2563eb", "No-batch", &BenchmarkSummary::NoBatch);
-    writeSeries("#dc2626", "Queue-batch", &BenchmarkSummary::QueueBatch);
+    writeSeries("#2563eb", &BenchmarkSummary::NoBatch);
+    writeSeries("#dc2626", &BenchmarkSummary::QueueBatch);
 
     output << "<line x1=\"700\" y1=\"82\" x2=\"738\" y2=\"82\" "
               "stroke=\"#2563eb\" stroke-width=\"4\"/>\n";
@@ -421,8 +481,13 @@ int main(int argc, char **argv) {
         std::cout << std::fixed << std::setprecision(3);
         std::cout << "config: max_batch=" << cfg.MaxBatch
                   << ", base_time=" << cfg.BaseTime << "ms"
-                  << ", seq_time=" << cfg.SeqTime << "ms/sequence"
                   << ", prefill_time=" << cfg.PrefillTime << "ms/token"
+                  << ", kv_block_size=" << cfg.KvBlockSize
+                  << " tokens, kv_capacity=" << cfg.KvBlockCapacity
+                  << " blocks, max_prefill_tokens_per_step="
+                  << cfg.MaxPrefillTokensPerStep
+                  << ", kv_load=" << cfg.KvLoadTime << "ms/block"
+                  << ", kv_compute=" << cfg.KvComputeTime << "ms/block"
                   << ", ttft_sla=" << cfg.TTFT << "ms"
                   << ", itl_sla=" << cfg.ITL << "ms\n";
 
@@ -442,12 +507,10 @@ int main(int argc, char **argv) {
                     return sum + request.MaxToken;
                 });
             summary.NoBatch = runBenchmark(noBatch, requests, cfg);
-            summary.QueueBatch =
-                runBenchmark(queueBatch, requests, cfg);
+            summary.QueueBatch = runBenchmark(queueBatch, requests, cfg);
             validateResult("no_batch lambda=" + formatRate(arrivalRate),
                 summary.NoBatch, requests, cfg);
-            validateResult("queue_batch lambda=" +
-                    formatRate(arrivalRate),
+            validateResult("queue_batch lambda=" + formatRate(arrivalRate),
                 summary.QueueBatch, requests, cfg);
 
             summary.ArrivalSpan =
@@ -478,7 +541,7 @@ int main(int argc, char **argv) {
                       << "x\n";
         }
 
-        writeSweepCsv(dataDirectory / "sweep.csv", summaries);
+        writeSweepCsv(dataDirectory / "sweep.csv", summaries, cfg);
         writeSweepSvg(dataDirectory / "poisson_long_tail_sweep.svg",
             summaries);
         std::cout << "\nWrote sweep results to "

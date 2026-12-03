@@ -8,9 +8,15 @@
 #include <vector>
 
 struct StepRes {
-    std::uint32_t Active; // decoded tokens; 0 marks a prefill step
+    std::uint32_t Active; // decoded tokens; may coexist with PrefillTokens
     std::uint32_t Slots; // 占用多少位置
     double Times; // milliseconds
+    std::uint32_t PrefillTokens {0}; // prompt tokens advanced in this step
+    std::uint64_t KvBlocks {0}; // KV blocks scanned by decode attention
+    std::uint64_t ResidentKvBlocks {0}; // allocated blocks after this step
+    double PrefillTime {0}; // milliseconds charged to prompt work
+    double KvLoadTime {0}; // milliseconds charged to KV streaming
+    double KvComputeTime {0}; // milliseconds charged to KV attention
 };
 
 struct DistributionStats {
@@ -32,19 +38,33 @@ struct BenchmarkStats {
     double ArrivalSpan {0}; // milliseconds
     double Throughput {0}; // completed requests per second
     double SlaPercent {0};
-    double PrefillTime {0}; // milliseconds, summed from Active==0 steps
-    double DecodeTime {0}; // milliseconds, summed from Active>0 steps
+    double PrefillTime {0}; // milliseconds, summed from prefill chunks
+    double DecodeTime {0}; // milliseconds, Times minus PrefillTime
+    double KvLoadTime {0}; // milliseconds spent streaming decode KV
+    double KvComputeTime {0}; // milliseconds spent in decode KV attention
     double BusyTime {0}; // prefill time + decode time, in milliseconds
     double PrefillPercent {0}; // percentage of BusyTime spent in prefill
     double PrefillWallPercent {0}; // percentage of WallTime spent in prefill
+    double KvTimePercent {0}; // percentage of BusyTime spent on KV work
+
+    std::uint64_t PrefillChunks {0};
+    std::uint64_t DecodeSteps {0};
+    std::uint64_t DecodeKvBlocks {0};
+    std::uint64_t PeakDecodeKvBlocksPerStep {0};
+    std::uint64_t PeakResidentKvBlocks {0};
+    std::uint32_t KvBlockSize {0};
+    std::uint64_t KvBlockCapacity {0};
+    double PeakKvCachePercent {0};
 };
 
 struct Result { // benchmark information
-    std::uint64_t requires {0};
+    std::uint64_t completed {0};
     std::uint64_t tokens {0};
     std::uint64_t goodrequires {0}; // satisfy ttft and itl
+    std::uint64_t rejected {0};
 
     double WallTime {0};
+    std::uint64_t preemptions {0};
     std::vector<StepRes> Steps;
     BenchmarkStats benchmark;
 };
@@ -94,13 +114,14 @@ inline Result CalcResult(const std::vector<Request> &reqs, double now,
 
     for(const Request &x : reqs) {
         if(x.Generated == x.MaxToken) {
-            res.requires++; // finish request
+            res.completed++; // finish request
             if(chk(x, Cfg)) res.goodrequires++;
             promptTokens.push_back(x.PromptLen);
             outputTokens.push_back(x.MaxToken);
             ttft.push_back(x.FirstToken - x.Arrival);
             latency.push_back(x.Finish - x.Arrival);
         }
+        if(x.Stat == ReqStat::Rejected) res.rejected++;
         res.tokens+=x.Generated;
     }
 
@@ -115,31 +136,48 @@ inline Result CalcResult(const std::vector<Request> &reqs, double now,
     }
     if(now > 0) {
         res.benchmark.Throughput =
-            1000.0 * static_cast<double>(res.requires) / now;
+            1000.0 * static_cast<double>(res.completed) / now;
     }
-    if(res.requires > 0) {
+    if(res.completed > 0) {
         res.benchmark.SlaPercent =
             100.0 * static_cast<double>(res.goodrequires) /
-            static_cast<double>(res.requires);
+            static_cast<double>(res.completed);
     }
 
     for(const StepRes &step : res.Steps) {
-        if(step.Active == 0) {
-            res.benchmark.PrefillTime += step.Times;
-        }
-        else {
-            res.benchmark.DecodeTime += step.Times;
+        res.benchmark.PrefillTime += step.PrefillTime;
+        res.benchmark.DecodeTime += step.Times - step.PrefillTime;
+        res.benchmark.KvLoadTime += step.KvLoadTime;
+        res.benchmark.KvComputeTime += step.KvComputeTime;
+        res.benchmark.PeakResidentKvBlocks = std::max(
+            res.benchmark.PeakResidentKvBlocks, step.ResidentKvBlocks);
+        if(step.PrefillTokens > 0) res.benchmark.PrefillChunks++;
+        if(step.Active > 0) {
+            res.benchmark.DecodeSteps++;
+            res.benchmark.DecodeKvBlocks += step.KvBlocks;
+            res.benchmark.PeakDecodeKvBlocksPerStep = std::max(
+                res.benchmark.PeakDecodeKvBlocksPerStep, step.KvBlocks);
         }
     }
     res.benchmark.BusyTime =
         res.benchmark.PrefillTime + res.benchmark.DecodeTime;
+    res.benchmark.KvBlockCapacity = Cfg.KvBlockCapacity;
+    res.benchmark.KvBlockSize = Cfg.KvBlockSize;
     if(res.benchmark.BusyTime > 0) {
         res.benchmark.PrefillPercent =
             100.0 * res.benchmark.PrefillTime / res.benchmark.BusyTime;
+        res.benchmark.KvTimePercent = 100.0 *
+            (res.benchmark.KvLoadTime + res.benchmark.KvComputeTime) /
+            res.benchmark.BusyTime;
     }
     if(res.WallTime > 0) {
         res.benchmark.PrefillWallPercent =
             100.0 * res.benchmark.PrefillTime / res.WallTime;
+    }
+    if(Cfg.KvBlockCapacity > 0) {
+        res.benchmark.PeakKvCachePercent = 100.0 *
+            static_cast<double>(res.benchmark.PeakResidentKvBlocks) /
+            static_cast<double>(Cfg.KvBlockCapacity);
     }
     return res;
 }

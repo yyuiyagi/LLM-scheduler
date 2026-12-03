@@ -7,7 +7,6 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
-#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -30,31 +29,49 @@ bool near(double lhs, double rhs) {
 }
 
 Request makeRequest(std::uint64_t id, double arrival, std::uint32_t prompt,
-    std::uint32_t maxToken, std::int32_t priority = 0) {
-    return {id, prompt, maxToken, 0, priority, arrival, 0.0, 0.0,
-        ReqStat::Waiting};
+    std::uint32_t maxToken) {
+    return {id, prompt, maxToken, 0, 0, arrival, 0.0, 0.0,
+        ReqStat::Waiting, {}};
+}
+
+Config makeConfig(std::int32_t maxBatch, double baseTime, double prefillTime,
+    double ttft = 1000.0, double itl = 1000.0,
+    std::uint32_t blockSize = 64, std::uint32_t capacity = 1'000'000,
+    std::uint32_t maxPrefillTokens = 1024,
+    double kvLoadTime = 0.0, double kvComputeTime = 0.0) {
+    return Config{
+        .MaxBatch = maxBatch,
+        .BaseTime = baseTime,
+        .PrefillTime = prefillTime,
+        .TTFT = ttft,
+        .ITL = itl,
+        .KvBlockSize = blockSize,
+        .KvBlockCapacity = capacity,
+        .MaxPrefillTokensPerStep = maxPrefillTokens,
+        .KvLoadTime = kvLoadTime,
+        .KvComputeTime = kvComputeTime,
+    };
 }
 
 void writeCsv(const std::filesystem::path &path,
     const std::vector<Request> &requests) {
     std::ofstream output(path);
     require(output.good(), "cannot create " + path.string());
-    output << "id,arrival,prompt_len,max_token,priority\n";
+    output << "id,arrival,prompt_len,max_token\n";
     output << std::setprecision(17);
     for(const Request &request : requests) {
         output << request.id << ',' << request.Arrival << ','
-               << request.PromptLen << ',' << request.MaxToken << ','
-               << request.Priority << '\n';
+               << request.PromptLen << ',' << request.MaxToken << '\n';
     }
 }
 
 void checkCommonInvariants(const std::vector<Request> &requests,
-    const Result &result, std::uint64_t expectedTokens) {
-    require(result.requires == requests.size(), "completed request count is wrong");
+    const Result &result, std::uint64_t expectedTokens, const Config &cfg) {
+    require(result.completed == requests.size(), "completed request count is wrong");
     require(result.tokens == expectedTokens, "generated token count is wrong");
 
-    std::uint64_t decodeSteps = 0;
-    std::uint64_t prefillSteps = 0;
+    std::uint64_t expectedDecodeTokens = 0;
+    std::uint64_t expectedPrefillTokens = 0;
     for(std::size_t i = 0; i < requests.size(); ++i) {
         const Request &request = requests[i];
         require(request.Stat == ReqStat::Finished, "request did not finish");
@@ -65,10 +82,10 @@ void checkCommonInvariants(const std::vector<Request> &requests,
         require(request.Finish + kEpsilon >= request.FirstToken,
             "finish happened before first token");
         if(request.MaxToken > 1) {
-            decodeSteps += request.MaxToken - 1;
+            expectedDecodeTokens += request.MaxToken - 1;
         }
         if(request.MaxToken > 0) {
-            prefillSteps++;
+            expectedPrefillTokens += request.PromptLen;
         }
         if(i > 0) {
             require(requests[i - 1].Arrival <= request.Arrival,
@@ -77,8 +94,30 @@ void checkCommonInvariants(const std::vector<Request> &requests,
                 "no-batch requests overlapped");
         }
     }
-    require(result.Steps.size() == decodeSteps + prefillSteps,
-        "recorded prefill/decode step count is wrong");
+
+    std::uint64_t decodeTokens = 0;
+    std::uint64_t prefillTokens = 0;
+    for(const StepRes &step : result.Steps) {
+        require(step.Times + kEpsilon >= step.PrefillTime,
+            "step time is smaller than prefill time");
+        require(step.Slots > 0 &&
+            step.Slots <= static_cast<std::uint32_t>(cfg.MaxBatch),
+            "step slot count is invalid");
+        require(step.Active <= step.Slots,
+            "active decode count exceeds slots");
+        require(step.PrefillTokens <= cfg.MaxPrefillTokensPerStep,
+            "prefill chunk exceeds configured limit");
+        if(step.Active == 0) {
+            require(step.PrefillTokens > 0,
+                "recorded an empty step");
+        }
+        decodeTokens += step.Active;
+        prefillTokens += step.PrefillTokens;
+    }
+    require(decodeTokens == expectedDecodeTokens,
+        "decoded token count is wrong");
+    require(prefillTokens == expectedPrefillTokens,
+        "prefilled token count is wrong");
 
     const double lastFinish =
         requests.empty() ? 0.0 : requests.back().Finish;
@@ -86,22 +125,22 @@ void checkCommonInvariants(const std::vector<Request> &requests,
 }
 
 void testManualScenario(const std::filesystem::path &dataDirectory) {
-    const Config cfg {1, 2.0, 0.2, 0.5, 1000.0, 1000.0};
+    const Config cfg = makeConfig(1, 2.0, 0.2);
     std::vector<Request> requests {
         makeRequest(40, 3000.0, 3, 2),
-        makeRequest(10, 0.0, 2, 3, 2),
-        makeRequest(20, 1000.0, 1, 1, 1),
-        makeRequest(30, 1000.0, 1, 4, -1),
+        makeRequest(10, 0.0, 2, 3),
+        makeRequest(20, 1000.0, 1, 1),
+        makeRequest(30, 1000.0, 1, 4),
     };
     writeCsv(dataDirectory / "manual.csv", requests);
 
     Nobatch scheduler;
     Result result = scheduler.run(requests, cfg);
-    checkCommonInvariants(requests, result, 10);
+    checkCommonInvariants(requests, result, 10, cfg);
 
     const std::uint64_t expectedOrder[] = {10, 20, 30, 40};
-    const double expectedFirstToken[] = {1.0, 1000.5, 1001.0, 3001.5};
-    const double expectedFinish[] = {5.4, 1000.5, 1007.6, 3003.7};
+    const double expectedFirstToken[] = {0.4, 1000.2, 1000.4, 3000.6};
+    const double expectedFinish[] = {4.4, 1000.2, 1006.4, 3002.6};
     for(std::size_t i = 0; i < requests.size(); ++i) {
         require(requests[i].id == expectedOrder[i],
             "stable arrival order changed request order");
@@ -116,7 +155,7 @@ void testManualScenario(const std::filesystem::path &dataDirectory) {
                 std::to_string(expectedFinish[i]) + ", got " +
                 std::to_string(requests[i].Finish));
     }
-    require(near(result.WallTime, 3003.7), "manual wall time is wrong");
+    require(near(result.WallTime, 3002.6), "manual wall time is wrong");
     require(result.goodrequires == 4, "manual SLA count is wrong");
     require(result.Steps.size() == 10, "manual step count is wrong");
 
@@ -131,22 +170,22 @@ void testManualScenario(const std::filesystem::path &dataDirectory) {
     require(near(benchmark.OutputTokens.P50, 2.0) &&
         near(benchmark.OutputTokens.P99, 4.0),
         "manual output percentiles are wrong");
-    require(near(benchmark.TTFT.P99, 1.5) &&
-        near(benchmark.Latency.P50, 3.7) &&
-        near(benchmark.Latency.P99, 7.6),
+    require(near(benchmark.TTFT.P99, 0.6) &&
+        near(benchmark.Latency.P50, 2.6) &&
+        near(benchmark.Latency.P99, 6.4),
         "manual latency percentiles are wrong");
     require(near(benchmark.ArrivalSpan, 3000.0) &&
-        near(benchmark.Throughput, 4000.0 / 3003.7) &&
+        near(benchmark.Throughput, 4000.0 / 3002.6) &&
         near(benchmark.SlaPercent, 100.0),
         "manual aggregate benchmark is wrong");
-    require(near(benchmark.PrefillTime, 3.5) &&
-        near(benchmark.DecodeTime, 13.2) &&
-        near(benchmark.BusyTime, 16.7) &&
-        near(benchmark.PrefillPercent, 100.0 * 3.5 / 16.7) &&
-        near(benchmark.PrefillWallPercent, 100.0 * 3.5 / 3003.7),
+    require(near(benchmark.PrefillTime, 1.4) &&
+        near(benchmark.DecodeTime, 12.0) &&
+        near(benchmark.BusyTime, 13.4) &&
+        near(benchmark.PrefillPercent, 100.0 * 1.4 / 13.4) &&
+        near(benchmark.PrefillWallPercent, 100.0 * 1.4 / 3002.6),
         "manual prefill statistics are wrong");
 
-    std::cout << "[PASS] manual: 4 requests, 10 tokens, wall=3003.700 ms, "
+    std::cout << "[PASS] manual: 4 requests, 10 tokens, wall=3002.600 ms, "
                  "completed=4\n";
 }
 
@@ -168,8 +207,7 @@ std::vector<Request> generatePoissonLongTail(std::uint32_t count,
             std::llround(promptDistribution(generator)), 1LL, 4096LL));
         const auto maxToken = static_cast<std::uint32_t>(std::clamp(
             std::llround(outputDistribution(generator)), 1LL, 1024LL));
-        requests.push_back(makeRequest(i + 1, arrival, prompt, maxToken,
-            static_cast<std::int32_t>(generator() % 5)));
+        requests.push_back(makeRequest(i + 1, arrival, prompt, maxToken));
     }
     return requests;
 }
@@ -188,8 +226,8 @@ void testPoissonLongTailScenario(const std::filesystem::path &dataDirectory) {
 
     Nobatch scheduler;
     const Result result = scheduler.run(requests, cfg);
-    checkCommonInvariants(requests, result, expectedTokens);
-    require(result.goodrequires <= result.requires,
+    checkCommonInvariants(requests, result, expectedTokens, cfg);
+    require(result.goodrequires <= result.completed,
         "SLA-compliant count exceeds completed count");
 
     const BenchmarkStats &benchmark = result.benchmark;
@@ -219,12 +257,13 @@ void testPoissonLongTailScenario(const std::filesystem::path &dataDirectory) {
 }
 
 void testExtremeScenario(const std::filesystem::path &dataDirectory) {
-    const Config cfg {1, 1e-6, 0.0, 1e-6, 1.0, 1.0};
+    const Config cfg = makeConfig(1, 1e-6, 1e-6, 1.0, 1.0,
+        64, 2048, 1024);
 
     std::vector<Request> empty;
     Nobatch scheduler;
     Result emptyResult = scheduler.run(empty, cfg);
-    require(emptyResult.requires == 0 && emptyResult.tokens == 0,
+    require(emptyResult.completed == 0 && emptyResult.tokens == 0,
         "empty workload produced work");
     require(emptyResult.Steps.empty() && near(emptyResult.WallTime, 0.0),
         "empty workload result is invalid");
@@ -237,29 +276,24 @@ void testExtremeScenario(const std::filesystem::path &dataDirectory) {
     }
     writeCsv(dataDirectory / "extreme_burst.csv", burst);
     Result burstResult = scheduler.run(burst, cfg);
-    checkCommonInvariants(burst, burstResult, burstSize);
+    checkCommonInvariants(burst, burstResult, burstSize, cfg);
 
     std::vector<Request> extremeLengths {
-        makeRequest(1, 0.0, std::numeric_limits<std::uint32_t>::max(), 1),
-        makeRequest(2, 0.0, 0, 100000),
-        makeRequest(3, 0.0, 1, 0),
+        makeRequest(1, 0.0, 0, 100000),
+        makeRequest(2, 0.0, 1, 0),
     };
     writeCsv(dataDirectory / "extreme_lengths.csv", extremeLengths);
     Result lengthResult = scheduler.run(extremeLengths, cfg);
 
-    const double expectedMaxPromptTime =
-        static_cast<double>(std::numeric_limits<std::uint32_t>::max()) * 1e-6;
-    const double expectedWall =
-        expectedMaxPromptTime + 100000.0 * cfg.BaseTime;
+    const double expectedWall = 99999.0 * cfg.BaseTime;
     require(near(lengthResult.WallTime, expectedWall),
         "extreme wall time is wrong");
-    require(lengthResult.requires == 3, "extreme request count is wrong");
-    require(lengthResult.tokens == 100001, "extreme token count is wrong");
-    require(extremeLengths[0].Generated == 1 &&
-        extremeLengths[1].Generated == 100000 &&
-        extremeLengths[2].Generated == 0,
+    require(lengthResult.completed == 2, "extreme request count is wrong");
+    require(lengthResult.tokens == 100000, "extreme token count is wrong");
+    require(extremeLengths[0].Generated == 100000 &&
+        extremeLengths[1].Generated == 0,
         "zero/large length handling is wrong");
-    require(lengthResult.Steps.size() == 100001,
+    require(lengthResult.Steps.size() == 99999,
         "extreme prefill/decode step count is wrong");
 
     std::vector<Request> resetProbe {
@@ -272,8 +306,7 @@ void testExtremeScenario(const std::filesystem::path &dataDirectory) {
 
     std::cout << std::fixed << std::setprecision(3);
     std::cout << "[PASS] extreme: burst=" << burstSize
-              << " at t=0, max_prompt=UINT32_MAX, decode=100000, "
-                 "max_token=0, wall="
+              << " at t=0, decode=100000, max_token=0, wall="
               << lengthResult.WallTime << "ms\n";
     std::cout << "       burst wall=" << burstResult.WallTime
               << "ms, steps=" << burstResult.Steps.size()

@@ -1,77 +1,140 @@
 #include "include/queue_batch.hpp"
+#include "include/block.hpp"
+
 #include <algorithm>
 #include <queue>
-
-// prefill 单独占用时间
-
-struct cmp { // priority 小的优先
-    bool operator()(const Request* a, const Request* b) const {
-        if(a -> Priority != b ->Priority) return a -> Priority > b ->Priority;
-        return a -> Arrival > b -> Arrival;
-    }
-};
+#include <stdexcept>
 
 Result QueueBatch::run(std::vector<Request> &reqs, Config Cfg){
+    if(Cfg.MaxBatch <= 0 || Cfg.KvBlockSize == 0 ||
+        Cfg.MaxPrefillTokensPerStep == 0) {
+        throw std::invalid_argument("invalid scheduler config");
+    }
+
+    BlockManager::init(Cfg.KvBlockSize, Cfg.KvBlockCapacity);
     Steps.clear();
     std::stable_sort(reqs.begin(), reqs.end(),
         [&](const Request &x, const Request &y) {return x.Arrival < y.Arrival; });
-    
-    const std::size_t n = reqs.size();
-    const std::size_t m = static_cast<std::size_t>(
-        std::max(1, Cfg.MaxBatch));
-    std::size_t i = 0;
-    double now = 0;
-    std::priority_queue<Request*, std::vector<Request*>, cmp> waiting_queue;
 
-    while(i < n || waiting_queue.size() || Batch.size()) {
-        while(i < n && reqs[i].Arrival <= now) {
-            if(reqs[i].MaxToken == 0) {
-                reqs[i].FirstToken = reqs[i].Finish = reqs[i].Arrival;
-                reqs[i].Stat = ReqStat::Finished;
-                i++;
+    double now = 0;
+    std::uint32_t SumBlocks = 0;
+    std::uint32_t n = reqs.size(), i = 0; // [0, i-1] have arrived
+    std::uint32_t m = Cfg.MaxBatch;
+    std::vector<Request*> decoding;
+    std::queue<Request*> queueing, waiting, prefilling;
+
+
+    while(i < n || queueing.size() || prefilling.size() || waiting.size() || decoding.size()) {
+        if((i < n && reqs[i].Arrival <= now) ||
+            (!queueing.size() && !prefilling.size() && !waiting.size() && !decoding.size())) {
+            // i -> queueing
+            Request &x = reqs[i++];
+
+            now = std::max(now, x.Arrival);
+            if(x.MaxToken <= 0) {
+                x.FirstToken = x.Finish = x.Arrival;
+                x.Stat = ReqStat::Finished;
                 continue;
             }
-            waiting_queue.push(&reqs[i]);
-            i++;
-        }
-        if(!waiting_queue.size() && !Batch.size()) {
-            now = reqs[i].Arrival;
+
+            std::uint32_t stokens = x.PromptLen + x.MaxToken;
+            if(BlockManager::CalcBlocks(stokens) > Cfg.KvBlockCapacity) {
+                x.Stat = ReqStat::Rejected;
+                continue;
+            }
+
+            x.Stat = ReqStat::Waiting;
+            queueing.push(&x);
             continue;
         }
 
-        if (Batch.size() < m && waiting_queue.size()) { // waiting -> decoding (prefill 独占时间)
-            Request* it = waiting_queue.top();
-            waiting_queue.pop();
-            now += it -> PromptLen * Cfg.PrefillTime;
-            it -> FirstToken = now;
-            it -> Generated = 1;
-            it -> Stat = ReqStat::Decoding;
-            Steps.push_back({0, 0, it -> PromptLen * Cfg.PrefillTime});
-
-            if(it -> MaxToken == 1) { // finish
-                it -> Stat = ReqStat::Finished;
-                it -> Finish = now;
-            }
-            else {
-                Batch.push_back(it);
-            }
-            continue; // prefill 之后可能有优先级更高的进 waiting queue
+        while(waiting.size() && decoding.size() < m) {
+            Request* x = waiting.front();
+            x->Stat = ReqStat::Decoding;
+            decoding.push_back(x);
+            waiting.pop();
         }
 
-        double T = Cfg.BaseTime + Batch.size() * Cfg.SeqTime;
+        while(queueing.size() && prefilling.size() < m) {
+            Request* x = queueing.front();
+            std::uint32_t need =
+                BlockManager::CalcBlocks(x->PromptLen + x->MaxToken);
+
+            if(need + SumBlocks <= Cfg.KvBlockCapacity) {
+                prefilling.push(x);
+                queueing.pop();
+                SumBlocks += need;
+            }
+            else break;
+        }
+
+        std::vector<double*> Nowptr;
+        std::uint32_t Active = decoding.size(), Skvblocks = 0;
+        for(Request* x : decoding) {
+            Skvblocks += x->blocks.NumBlock();
+            x -> Generated++;
+            x -> blocks.append();
+            if(x -> Generated == x -> MaxToken) {
+                Nowptr.push_back(&(x->Finish));
+                x->Stat = ReqStat::Finished;
+                SumBlocks -= BlockManager::CalcBlocks(
+                    x->PromptLen + x->MaxToken);
+                x->blocks.release();
+            }
+        }
+        erase_if(decoding,[](Request *a){ return a->Generated == a->MaxToken; });
+
+        double KvLoadTime = Skvblocks * Cfg.KvLoadTime;
+        double KvComputeTime = Skvblocks * Cfg.KvComputeTime;
+
+        uint32_t Used = Active, Sprefill = 0;
+        while(Used < m && Sprefill < Cfg.MaxPrefillTokensPerStep) {
+            if(!prefilling.size()) break;
+            Request* x = prefilling.front();
+            if(x->PromptLen == x->Prefilled) { // promptlen == 0
+                x->FirstToken = now;
+                x->Generated = 1;
+                prefilling.pop();
+                if(x->MaxToken == 1) {
+                    x->Stat = ReqStat::Finished;
+                    x->Finish = now;
+                    SumBlocks -= BlockManager::CalcBlocks(
+                        x->PromptLen + x->MaxToken);
+                    x->blocks.release();
+                }
+                else waiting.push(x);
+                continue;
+            }
+            std::uint32_t t = std::min(Cfg.MaxPrefillTokensPerStep - Sprefill, x->PromptLen - x->Prefilled);
+            x->Prefilled += t;
+            x->blocks.append(t);
+            Sprefill += t;
+            Used++;
+            if(x->Prefilled == x->PromptLen){
+                Nowptr.push_back(&(x->FirstToken));
+                x->Generated = 1;
+                prefilling.pop();
+                if(x->MaxToken == 1) {
+                    x->Stat = ReqStat::Finished;
+                    Nowptr.push_back(&(x->Finish));
+                    SumBlocks -= BlockManager::CalcBlocks(
+                        x->PromptLen + x->MaxToken);
+                    x->blocks.release();
+                }
+                else waiting.push(x);
+            }
+            else break;
+        }
+
+        if(Active == 0 && Sprefill == 0) continue;
+
+        double T = KvLoadTime + KvComputeTime + Sprefill * Cfg.PrefillTime;
+        if(Active) T += Cfg.BaseTime;
         now += T;
-        std::vector<Request*> tmp;
-        for(auto it : Batch) {
-            it -> Generated++;
-            if(it -> Generated == it -> MaxToken) {
-                it -> Stat = ReqStat::Finished;
-                it -> Finish = now;
-            }
-            else tmp.push_back(it);
-        }
-        Steps.push_back({static_cast<std::uint32_t>(Batch.size()),
-            static_cast<std::uint32_t>(m), T});
-        Batch.swap(tmp);
+        for(auto it : Nowptr) *it = now;
+        Steps.push_back({Active, Used, T, Sprefill, Skvblocks, BlockManager::sumblocks,
+            Sprefill * Cfg.PrefillTime, KvLoadTime, KvComputeTime});
     }
+
     return CalcResult(reqs, now, Steps, Cfg);
 }
