@@ -139,6 +139,7 @@ rank = ceil(percentile * sample_count)
 
 ```text
 Goodput = goodrequires / WallTime
+GoodputPercent = goodrequires / all_requests
 ```
 
 `StepRes` 同时记录 decode token 数、prefill token 数、KV block 数、resident block 数、reserved block 数和各项成本，允许一个混合 step 同时包含 prefill 与 decode。
@@ -166,6 +167,15 @@ benchmark 中的 ITL 百分位是各请求平均 ITL 的跨请求分布，与 Go
 | `PrefillLengthPenalty` | 0.01 ms/token |
 
 `KvLoadTime` 和 `KvComputeTime` 是根据公开硬件参数推导的 profile，不是真实 kernel 实测值。
+
+Long-context workload 使用独立的 `LONG_CONTEXT_CFG`：
+
+| 字段 | 值 |
+|---|---:|
+| `TTFT` | 3000 ms |
+| `ITL` | 100 ms |
+
+cold P50 prompt 的 prefill 下界约为 `8183 * 0.15 = 1227 ms`；当前 QueueBatch 在低负载下 TTFT P50 约为 2.7 s，ITL P99 约为 67 ms。因此使用 3000/100 ms，让 long-context workload 产生有区分度的结果，而不是被普通 chat 的 200/50 ms 全部截断。
 
 ## 9. Benchmark 设计
 
@@ -197,6 +207,8 @@ benchmark 中的 ITL 百分位是各请求平均 ITL 的跨请求分布，与 Go
 - 实际 token 加权命中率约为 79.7%。
 
 所有到达率复用相同请求样本，因此只改变并发压力和排队行为。`long_context` 在 λ≥0.5 时 reserved KV 达到 6144 block 上限，用于验证容量准入和排队行为。
+
+benchmark 同时输出绝对 SLA Goodput 和 `GoodputPercent` 曲线。后者使用全部到达请求作为分母，避免不同 λ 的线性吞吐量差异掩盖调度质量。
 
 ## 10. 已知简化
 
@@ -253,7 +265,8 @@ OnePrefill 仅在 `waiting.size() <= MaxWaitingRequests` 时选择新的 prefill
 - 70% 命中、λ=12 时，QueueBatch Goodput 为 0.920，OnePrefill 为 10.283；TTFT P99 从 8,445.7 ms 降至 189.7 ms。
 - 80% 命中、λ=12 时，QueueBatch Goodput 为 8.019，OnePrefill 为 10.914；综合 SLA 从 69.55% 升至 99.95%。
 - `MaxWaitingRequests=0` 时，70% 命中、λ=12 的 ITL P99 为 28.1 ms，但拒绝率为 10.70%。
-- cold long-context 全部被 reject，因为 8K prompt 的纯 prefill 下界已超过 200 ms TTFT。
+- 使用独立 long-context 配置后，cold long-text 不再全部被 reject；λ=0.25 时 OnePrefill Goodput 为 0.180 req/s，拒绝率为 21.60%。
+- cached long-context、λ=1 时 OnePrefill Goodput 为 0.734 req/s，TTFT/ITL P99 为 3331.4/60.4 ms，拒绝率为 12.80%。
 
 TTFT 估计未包含当前 decode 的 KV 时间，也没有在请求已经 prefill 后重新检查是否过期。这两个地方仍可能导致误拒绝，或产生无法满足 ITL 的请求。
 

@@ -51,3 +51,11 @@ const Config CFG = {
     32, 5.0, 0.15, 200, 50,
     64, 6144, 256, 0, 0.0055, 0.0010, 10.0, 0.01,
 };
+
+// Long prompts have an unavoidable prefill cost. Use a separate SLA profile:
+// the cold P50 prompt alone takes about 1.23 s to prefill, while long-context
+// batching currently shows ITL P99 around 67 ms.
+const Config LONG_CONTEXT_CFG = {
+    32, 5.0, 0.15, 3000, 100,
+    64, 6144, 256, 0, 0.0055, 0.0010, 10.0, 0.01,
+};

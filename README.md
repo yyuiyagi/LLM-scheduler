@@ -75,10 +75,15 @@ benchmark 会分别运行 no-batch、QueueBatch 和 OnePrefill，三者使用相
 ```text
 build/benchmark/sweep.csv
 build/benchmark/poisson_long_tail_sweep.svg
+build/benchmark/poisson_long_tail_goodput_percent.svg
 build/benchmark/chat_cached_70_sweep.svg
+build/benchmark/chat_cached_70_goodput_percent.svg
 build/benchmark/chat_cached_80_sweep.svg
+build/benchmark/chat_cached_80_goodput_percent.svg
 build/benchmark/long_context_sweep.svg
+build/benchmark/long_context_goodput_percent.svg
 build/benchmark/long_context_cached_sweep.svg
+build/benchmark/long_context_cached_goodput_percent.svg
 build/benchmark/chat_lambda_*.csv
 build/benchmark/chat_cached_70_lambda_*.csv
 build/benchmark/chat_cached_80_lambda_*.csv
@@ -109,28 +114,35 @@ bench/
   results/
     sweep.csv
     poisson_long_tail_sweep.svg
+    poisson_long_tail_goodput_percent.svg
     chat_cached_70_sweep.svg
+    chat_cached_70_goodput_percent.svg
     chat_cached_80_sweep.svg
+    chat_cached_80_goodput_percent.svg
     long_context_sweep.svg
+    long_context_goodput_percent.svg
     long_context_cached_sweep.svg
+    long_context_cached_goodput_percent.svg
 ```
 
 ## Benchmark
 
 使用固定随机种子和以下 workload。Prefix hit 只跳过对应 prompt 前缀的 prefill 计算，不共享物理 KV block。
 
-| workload | 请求数 | Prompt P50/P99 | Output P50/P99 | Target / realized hit |
-|---|---:|---:|---:|---:|
-| `chat` | 2,000 | 526 / 3,469 | 94 / 1,024 | 0% |
-| `chat_cached_70` | 2,000 | 526 / 3,469 | 94 / 1,024 | 70% / 65.6% |
-| `chat_cached_80` | 2,000 | 526 / 3,469 | 94 / 1,024 | 80% / 75.7% |
-| `long_context` | 500 | 8,183 / 54,110 | 456 / 3,238 | 0% |
-| `long_context_cached` | 500 | 8,183 / 54,110 | 456 / 3,238 | 80% / 79.8% |
+| workload | 请求数 | Prompt P50/P99 | Output P50/P99 | Target / realized hit | TTFT / ITL SLA |
+|---|---:|---:|---:|---:|---:|
+| `chat` | 2,000 | 526 / 3,469 | 94 / 1,024 | 0% | 200 / 50 ms |
+| `chat_cached_70` | 2,000 | 526 / 3,469 | 94 / 1,024 | 70% / 65.6% | 200 / 50 ms |
+| `chat_cached_80` | 2,000 | 526 / 3,469 | 94 / 1,024 | 80% / 75.7% | 200 / 50 ms |
+| `long_context` | 500 | 8,183 / 54,110 | 456 / 3,238 | 0% | 3000 / 100 ms |
+| `long_context_cached` | 500 | 8,183 / 54,110 | 456 / 3,238 | 80% / 79.8% | 3000 / 100 ms |
 
 系统吞吐与有效吞吐：
 
 `goodput = 同时满足 TTFT 与平均 ITL SLA 的完成请求数 / wall time`。
-默认 SLA 为 `TTFT <= 200 ms`、请求平均 `ITL <= 50 ms`。
+`goodput_percent = SLA 达标请求数 / 全部到达请求数`，不受 λ 的线性吞吐影响。
+
+Long-context 使用单独的 SLA：`TTFT <= 3000 ms`、平均 `ITL <= 100 ms`。依据是 cold P50 prompt 本身约需 `8183 × 0.15 = 1,227 ms` prefill，当前 QueueBatch 在低负载下 TTFT P50 约 2.7 s，而 ITL P99 约 67 ms。普通 chat 的 200/50 ms 会把长文本 workload 全部压成无效的 0 Goodput。
 
 下表列出全部核心结果。`TTFT/ITL` 均为 P99，单位 ms；`Goodput` 单位 req/s；`Reject` 是全部到达请求中的拒绝比例。
 
@@ -180,26 +192,32 @@ bench/
 
 ### Long Context
 
-Prompt P50/P99 为 8,183/54,110，Output P50/P99 为 456/3,238。`long_context_cached` 的目标缓存率是 80%，实际约为 79.8%。
+Prompt P50/P99 为 8,183/54,110，Output P50/P99 为 456/3,238。`long_context_cached` 的目标缓存率是 80%，实际约为 79.8%。本节使用独立的 `LONG_CONTEXT_CFG`：TTFT 3000 ms、ITL 100 ms。
 
 | Workload | λ | No-batch GP | No-batch TTFT/ITL | Queue GP | Queue TTFT/ITL | OnePrefill GP | OnePrefill TTFT/ITL | Reject |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
-| cold | 0.25 | 0.000 | 922,032.9 / 10.5 | 0.000 | 20,393.7 / 60.9 | 0.000 | — / — | 100.00% |
-| cold | 0.50 | 0.000 | 1,966,620.8 / 10.5 | 0.000 | 323,903.6 / 66.9 | 0.000 | — / — | 100.00% |
-| cold | 1.00 | 0.000 | 2,494,854.0 / 10.5 | 0.000 | 828,734.4 / 67.0 | 0.000 | — / — | 100.00% |
-| cold | 2.00 | 0.000 | 2,759,436.3 / 10.5 | 0.000 | 1,092,621.7 / 67.0 | 0.000 | — / — | 100.00% |
-| cold | 4.00 | 0.000 | 2,891,727.5 / 10.5 | 0.000 | 1,224,700.0 / 66.9 | 0.000 | — / — | 100.00% |
-| cached | 0.25 | 0.003 | 313,546.4 / 10.5 | 0.068 | 2,185.0 / 21.3 | 0.069 | 189.9 / 6.3 | 70.60% |
-| cached | 0.50 | 0.001 | 1,298,077.8 / 10.5 | 0.096 | 2,591.7 / 38.6 | 0.136 | 189.7 / 6.8 | 71.00% |
-| cached | 1.00 | 0.000 | 1,822,566.0 / 10.5 | 0.022 | 112,391.2 / 65.5 | 0.269 | 193.0 / 7.8 | 71.00% |
-| cached | 2.00 | 0.000 | 2,087,148.3 / 10.5 | 0.007 | 359,434.2 / 65.6 | 0.517 | 199.6 / 9.5 | 71.00% |
-| cached | 4.00 | 0.000 | 2,219,439.5 / 10.5 | 0.002 | 489,367.5 / 65.4 | 0.867 | 202.0 / 11.5 | 73.20% |
+| cold | 0.25 | 0.001 | 922,032.9 / 10.5 | 0.125 | 20,393.7 / 60.9 | 0.180 | 3,075.5 / 25.8 | 21.60% |
+| cold | 0.50 | 0.000 | 1,966,620.8 / 10.5 | 0.019 | 323,903.6 / 66.9 | 0.323 | 3,157.8 / 47.4 | 27.40% |
+| cold | 1.00 | 0.000 | 2,494,854.0 / 10.5 | 0.001 | 828,734.4 / 67.0 | 0.418 | 3,659.7 / 54.6 | 44.60% |
+| cold | 2.00 | 0.000 | 2,759,436.3 / 10.5 | 0.001 | 1,092,621.7 / 67.0 | 0.335 | 4,006.0 / 62.6 | 68.00% |
+| cold | 4.00 | 0.000 | 2,891,727.5 / 10.5 | 0.001 | 1,224,700.0 / 66.9 | 0.186 | 4,151.5 / 68.3 | 83.40% |
+| cached | 0.25 | 0.008 | 313,546.4 / 10.5 | 0.234 | 2,185.0 / 21.3 | 0.234 | 2,178.1 / 21.4 | 0.00% |
+| cached | 0.50 | 0.003 | 1,298,077.8 / 10.5 | 0.463 | 2,591.7 / 38.6 | 0.463 | 2,574.4 / 37.5 | 0.20% |
+| cached | 1.00 | 0.002 | 1,822,566.0 / 10.5 | 0.185 | 112,391.2 / 65.5 | 0.734 | 3,331.4 / 60.4 | 12.80% |
+| cached | 2.00 | 0.001 | 2,087,148.3 / 10.5 | 0.075 | 359,434.2 / 65.6 | 0.570 | 4,092.1 / 66.2 | 53.00% |
+| cached | 4.00 | 0.001 | 2,219,439.5 / 10.5 | 0.029 | 489,367.5 / 65.4 | 0.441 | 3,533.6 / 65.0 | 73.40% |
 
 ![Chat SLA Goodput](bench/results/poisson_long_tail_sweep.svg)
 
+![Chat SLA Goodput Percentage](bench/results/poisson_long_tail_goodput_percent.svg)
+
 ![Long-context SLA Goodput](bench/results/long_context_sweep.svg)
 
+![Long-context SLA Goodput Percentage](bench/results/long_context_goodput_percent.svg)
+
 ![Cached Long-context SLA Goodput](bench/results/long_context_cached_sweep.svg)
+
+![Cached Long-context SLA Goodput Percentage](bench/results/long_context_cached_goodput_percent.svg)
 
 ## 结果总结
 
@@ -208,7 +226,8 @@ Prompt P50/P99 为 8,183/54,110，Output P50/P99 为 456/3,238。`long_context_c
 - OnePrefill 使用 slack 排序、逐 prompt 连续 prefill 和 waiting backpressure，将失败主要转化为 reject。
 - 70% 缓存、λ=12 时，OnePrefill 的 Goodput 为 10.283 req/s，TTFT/ITL P99 为 189.7/28.1 ms。
 - 80% 缓存、λ=12 时，OnePrefill 的 Goodput 为 10.914 req/s，TTFT/ITL P99 为 182.8/23.3 ms。
-- cold long-context 的所有请求都被 reject，因为 8K prompt 的 prefill 下界已超过 200 ms TTFT SLA。
-- cached long-context、λ=4 时，OnePrefill Goodput 为 0.867 req/s，TTFT/ITL P99 为 202.0/11.5 ms，但拒绝率为 73.20%。
+- 独立 long-context SLA 下，cold long-context、λ=0.25 时 OnePrefill Goodput 达到 0.180 req/s；高负载时仍因队列增长而下降。
+- cached long-context、λ=1 时 OnePrefill Goodput 为 0.734 req/s，TTFT/ITL P99 为 3,331.4/60.4 ms，拒绝率为 12.80%。
+- cached long-context、λ=4 时 OnePrefill Goodput 为 0.441 req/s，拒绝率为 73.40%；高负载主要通过拒绝保护已接受请求的 SLA。
 
 完整指标、拒绝数、KV 峰值和 DecodeWait 见 [sweep.csv](bench/results/sweep.csv)。

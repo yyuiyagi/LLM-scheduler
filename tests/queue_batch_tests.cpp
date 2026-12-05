@@ -181,6 +181,9 @@ void checkCompletedWorkload(const std::vector<Request> &original,
                 1000.0 * result.goodrequires / result.WallTime),
             "goodput is wrong");
     }
+    require(near(result.benchmark.GoodputPercent,
+            100.0 * result.goodrequires / scheduled.size()),
+        "goodput percentage is wrong");
     require(result.benchmark.TTFTPercent >= 0.0 &&
         result.benchmark.TTFTPercent <= 100.0 &&
         result.benchmark.ITLPercent >= 0.0 &&

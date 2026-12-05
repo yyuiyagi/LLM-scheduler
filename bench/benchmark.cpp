@@ -35,6 +35,7 @@ struct WorkloadProfile {
     std::uint32_t OutputMax;
     double PrefixCacheHitRate;
     std::vector<double> ArrivalRates;
+    bool UseLongContextConfig {false};
 };
 
 const WorkloadProfile kChatWorkload {
@@ -62,14 +63,14 @@ const WorkloadProfile kLongContextWorkload {
     "long_context", 500, 20261203,
     8192.0, 0.80, 2048, 65536,
     512.0, 0.90, 128, 4096, 0.0,
-    {0.25, 0.5, 1.0, 2.0, 4.0},
+    {0.25, 0.5, 1.0, 2.0, 4.0}, true,
 };
 
 const WorkloadProfile kLongContextCachedWorkload {
     "long_context_cached", 500, 20261203,
     8192.0, 0.80, 2048, 65536,
     512.0, 0.90, 128, 4096, 0.80,
-    {0.25, 0.5, 1.0, 2.0, 4.0},
+    {0.25, 0.5, 1.0, 2.0, 4.0}, true,
 };
 
 const std::array<WorkloadProfile, 5> kWorkloads {
@@ -89,6 +90,7 @@ struct BenchmarkSummary {
     double OutputP99 {0};
     double CacheHitRate {0}; // configured target, before block alignment
     double RealizedCacheHitRate {0};
+    Config Cfg;
     Result NoBatch;
     Result QueueBatch;
     Result OnePrefill;
@@ -312,7 +314,9 @@ void printMetrics(const std::string &name, const Result &result) {
               << result.WallTime / kMillisecondsPerSecond
               << "s throughput=" << std::setw(9) << stats.Throughput
               << "req/s goodput=" << std::setw(9) << stats.Goodput
-              << "req/s SLA=" << std::setw(8) << stats.SlaPercent
+              << "req/s GP_pass=" << std::setw(8)
+              << stats.GoodputPercent << "% SLA=" << std::setw(8)
+              << stats.SlaPercent
               << " TTFT_pass=" << stats.TTFTPercent
               << " ITL_pass=" << stats.ITLPercent
               << " TTFT p50/p95/p99=" << stats.TTFT.P50 << '/'
@@ -347,7 +351,7 @@ void printMetrics(const std::string &name, const Result &result) {
 }
 
 void writeSweepCsv(const std::filesystem::path &path,
-    const std::vector<BenchmarkSummary> &summaries, const Config &cfg) {
+    const std::vector<BenchmarkSummary> &summaries) {
     std::ofstream output(path);
     if(!output) {
         throw std::runtime_error("cannot create " + path.string());
@@ -359,6 +363,7 @@ void writeSweepCsv(const std::filesystem::path &path,
               "no_batch_wall_ms,queue_batch_wall_ms,speedup,"
               "no_batch_throughput_req_s,queue_batch_throughput_req_s,"
               "no_batch_goodput_req_s,queue_batch_goodput_req_s,"
+              "no_batch_goodput_percent,queue_batch_goodput_percent,"
               "no_batch_ttft_mean_ms,no_batch_ttft_p50_ms,"
               "no_batch_ttft_p95_ms,no_batch_ttft_p99_ms,"
               "queue_batch_ttft_mean_ms,queue_batch_ttft_p50_ms,"
@@ -396,6 +401,7 @@ void writeSweepCsv(const std::filesystem::path &path,
               "queue_batch_peak_reserved_kv_blocks,"
               "kv_block_size,kv_block_capacity,"
               "max_prefill_tokens_per_step,max_waiting_requests,"
+              "ttft_sla_ms,itl_sla_ms,"
               "ttft_safety_margin_ms,"
               "prefill_length_penalty_ms_per_token,"
               "no_batch_prefill_chunks,queue_batch_prefill_chunks,"
@@ -404,6 +410,7 @@ void writeSweepCsv(const std::filesystem::path &path,
               "one_prefill_wall_ms,one_prefill_speedup_vs_queue,"
               "one_prefill_throughput_req_s,"
               "one_prefill_goodput_req_s,"
+              "one_prefill_goodput_percent,"
               "one_prefill_ttft_mean_ms,one_prefill_ttft_p50_ms,"
               "one_prefill_ttft_p95_ms,one_prefill_ttft_p99_ms,"
               "one_prefill_itl_mean_ms,one_prefill_itl_p50_ms,"
@@ -448,6 +455,8 @@ void writeSweepCsv(const std::filesystem::path &path,
                << queueBatch.benchmark.Throughput << ','
                << noBatch.benchmark.Goodput << ','
                << queueBatch.benchmark.Goodput << ','
+               << noBatch.benchmark.GoodputPercent << ','
+               << queueBatch.benchmark.GoodputPercent << ','
                << noBatch.benchmark.TTFT.Mean << ','
                << noBatch.benchmark.TTFT.P50 << ','
                << noBatch.benchmark.TTFT.P95 << ','
@@ -510,10 +519,12 @@ void writeSweepCsv(const std::filesystem::path &path,
                << queueBatch.benchmark.PeakReservedKvBlocks << ','
                << queueBatch.benchmark.KvBlockSize << ','
                << queueBatch.benchmark.KvBlockCapacity << ','
-               << cfg.MaxPrefillTokensPerStep << ','
-               << cfg.MaxWaitingRequests << ','
-               << cfg.TTFTSafetyMargin << ','
-               << cfg.PrefillLengthPenalty << ','
+               << summary.Cfg.MaxPrefillTokensPerStep << ','
+               << summary.Cfg.MaxWaitingRequests << ','
+               << summary.Cfg.TTFT << ','
+               << summary.Cfg.ITL << ','
+               << summary.Cfg.TTFTSafetyMargin << ','
+               << summary.Cfg.PrefillLengthPenalty << ','
                << noBatch.benchmark.PrefillChunks << ','
                << queueBatch.benchmark.PrefillChunks << ','
                << noBatch.preemptions << ','
@@ -524,6 +535,7 @@ void writeSweepCsv(const std::filesystem::path &path,
                << queueBatch.WallTime / onePrefill.WallTime << ','
                << onePrefill.benchmark.Throughput << ','
                << onePrefill.benchmark.Goodput << ','
+               << onePrefill.benchmark.GoodputPercent << ','
                << onePrefill.benchmark.TTFT.Mean << ','
                << onePrefill.benchmark.TTFT.P50 << ','
                << onePrefill.benchmark.TTFT.P95 << ','
@@ -569,22 +581,27 @@ std::string svgNumber(double value, int precision = 2) {
 }
 
 void writeSweepSvg(const std::filesystem::path &path,
-    const std::vector<BenchmarkSummary> &summaries) {
+    const std::vector<BenchmarkSummary> &summaries, bool percentage) {
     constexpr double left = 100.0;
     constexpr double right = 1040.0;
     constexpr double top = 90.0;
     constexpr double bottom = 540.0;
 
-    double maxGoodput = 1.0;
-    for(const BenchmarkSummary &summary : summaries) {
-        maxGoodput = std::max({
-            maxGoodput,
-            summary.NoBatch.benchmark.Goodput,
-            summary.QueueBatch.benchmark.Goodput,
-            summary.OnePrefill.benchmark.Goodput,
-        });
+    double maxValue = 1.0;
+    if(percentage) {
+        maxValue = 100.0;
     }
-    maxGoodput = std::ceil(maxGoodput);
+    else {
+        for(const BenchmarkSummary &summary : summaries) {
+            maxValue = std::max({
+                maxValue,
+                summary.NoBatch.benchmark.Goodput,
+                summary.QueueBatch.benchmark.Goodput,
+                summary.OnePrefill.benchmark.Goodput,
+            });
+        }
+        maxValue = std::ceil(maxValue);
+    }
 
     std::ofstream output(path);
     if(!output) {
@@ -597,7 +614,9 @@ void writeSweepSvg(const std::filesystem::path &path,
     output << "<text x=\"550\" y=\"38\" text-anchor=\"middle\" "
               "font-family=\"sans-serif\" font-size=\"24\" "
               "font-weight=\"700\" fill=\"#0f172a\">"
-              "KV cache + chunked prefill: SLA goodput</text>\n";
+              "KV cache + chunked prefill: SLA "
+           << (percentage ? "goodput percentage" : "goodput")
+           << "</text>\n";
     output << "<text x=\"550\" y=\"64\" text-anchor=\"middle\" "
               "font-family=\"sans-serif\" font-size=\"14\" fill=\"#475569\">"
            << first.Workload << ", " << first.Requests << " requests, "
@@ -607,14 +626,15 @@ void writeSweepSvg(const std::filesystem::path &path,
     for(int i = 0; i <= 5; ++i) {
         const double fraction = static_cast<double>(i) / 5.0;
         const double y = bottom - fraction * (bottom - top);
-        const double value = fraction * maxGoodput;
+        const double value = fraction * maxValue;
         output << "<line x1=\"" << left << "\" y1=\"" << y
                << "\" x2=\"" << right << "\" y2=\"" << y
                << "\" stroke=\"#cbd5e1\" stroke-width=\"1\"/>\n";
         output << "<text x=\"" << (left - 14.0) << "\" y=\"" << (y + 5.0)
                << "\" text-anchor=\"end\" font-family=\"sans-serif\" "
                   "font-size=\"13\" fill=\"#475569\">"
-               << svgNumber(value, 2) << "</text>\n";
+               << svgNumber(value, percentage ? 0 : 2)
+               << (percentage ? "%" : "") << "</text>\n";
     }
     output << "<line x1=\"" << left << "\" y1=\"" << bottom
            << "\" x2=\"" << right << "\" y2=\"" << bottom
@@ -638,14 +658,17 @@ void writeSweepSvg(const std::filesystem::path &path,
                << summaries[i].ArrivalRate << "</text>\n";
     }
 
-    const auto yForGoodput = [&](double goodput) {
-        return bottom - goodput / maxGoodput * (bottom - top);
+    const auto metric = [percentage](const Result &result) {
+        return percentage ? result.benchmark.GoodputPercent :
+            result.benchmark.Goodput;
+    };
+    const auto yForValue = [&](double value) {
+        return bottom - value / maxValue * (bottom - top);
     };
     const auto writeSeries = [&](const std::string &color, auto member) {
         std::ostringstream points;
         for(std::size_t i = 0; i < summaries.size(); ++i) {
-            const double y =
-                yForGoodput((summaries[i].*member).benchmark.Goodput);
+            const double y = yForValue(metric(summaries[i].*member));
             if(i != 0) points << ' ';
             points << xPositions[i] << ',' << y;
         }
@@ -654,8 +677,7 @@ void writeSweepSvg(const std::filesystem::path &path,
                << "\" stroke-width=\"4\" stroke-linejoin=\"round\" "
                   "stroke-linecap=\"round\"/>\n";
         for(std::size_t i = 0; i < summaries.size(); ++i) {
-            const double y =
-                yForGoodput((summaries[i].*member).benchmark.Goodput);
+            const double y = yForValue(metric(summaries[i].*member));
             output << "<circle cx=\"" << xPositions[i] << "\" cy=\""
                    << y << "\" r=\"6\" fill=\"#f8fafc\" stroke=\""
                    << color << "\" stroke-width=\"3\"/>\n";
@@ -684,7 +706,9 @@ void writeSweepSvg(const std::filesystem::path &path,
     output << "<text x=\"24\" y=\"315\" text-anchor=\"middle\" "
               "font-family=\"sans-serif\" font-size=\"15\" fill=\"#334155\" "
               "transform=\"rotate(-90 24 315)\">"
-              "SLA goodput (requests/second)</text>\n";
+           << (percentage ? "SLA goodput percentage (%)" :
+               "SLA goodput (requests/second)")
+           << "</text>\n";
     output << "</svg>\n";
 }
 
@@ -696,10 +720,12 @@ int main(int argc, char **argv) {
             argc > 1 ? argv[1] : "build/benchmark";
         std::filesystem::create_directories(dataDirectory);
 
-        Config cfg = CFG;
+        Config chatCfg = CFG;
+        Config longContextCfg = LONG_CONTEXT_CFG;
         if(argc > 2) {
-            cfg.MaxWaitingRequests =
+            chatCfg.MaxWaitingRequests =
                 static_cast<std::uint32_t>(std::stoul(argv[2]));
+            longContextCfg.MaxWaitingRequests = chatCfg.MaxWaitingRequests;
         }
         std::vector<BenchmarkSummary> summaries;
         Nobatch noBatch;
@@ -707,23 +733,31 @@ int main(int argc, char **argv) {
         OnePrefill onePrefill;
 
         std::cout << std::fixed << std::setprecision(3);
-        std::cout << "config: max_batch=" << cfg.MaxBatch
-                  << ", base_time=" << cfg.BaseTime << "ms"
-                  << ", prefill_time=" << cfg.PrefillTime << "ms/token"
-                  << ", kv_block_size=" << cfg.KvBlockSize
-                  << " tokens, kv_capacity=" << cfg.KvBlockCapacity
-                  << " blocks, max_prefill_tokens_per_step="
-                  << cfg.MaxPrefillTokensPerStep
-                  << ", max_waiting_requests=" << cfg.MaxWaitingRequests
-                  << ", ttft_safety_margin=" << cfg.TTFTSafetyMargin
-                  << "ms, prefill_length_penalty="
-                  << cfg.PrefillLengthPenalty << "ms/token"
-                  << ", kv_load=" << cfg.KvLoadTime << "ms/block"
-                  << ", kv_compute=" << cfg.KvComputeTime << "ms/block"
-                  << ", ttft_sla=" << cfg.TTFT << "ms"
-                  << ", itl_sla=" << cfg.ITL << "ms\n";
+        const auto printConfig = [](const std::string &name,
+                                        const Config &cfg) {
+            std::cout << "config[" << name << "]: max_batch="
+                      << cfg.MaxBatch
+                      << ", base_time=" << cfg.BaseTime << "ms"
+                      << ", prefill_time=" << cfg.PrefillTime << "ms/token"
+                      << ", kv_block_size=" << cfg.KvBlockSize
+                      << " tokens, kv_capacity=" << cfg.KvBlockCapacity
+                      << " blocks, max_prefill_tokens_per_step="
+                      << cfg.MaxPrefillTokensPerStep
+                      << ", max_waiting_requests=" << cfg.MaxWaitingRequests
+                      << ", ttft_safety_margin=" << cfg.TTFTSafetyMargin
+                      << "ms, prefill_length_penalty="
+                      << cfg.PrefillLengthPenalty << "ms/token"
+                      << ", kv_load=" << cfg.KvLoadTime << "ms/block"
+                      << ", kv_compute=" << cfg.KvComputeTime << "ms/block"
+                      << ", ttft_sla=" << cfg.TTFT << "ms"
+                      << ", itl_sla=" << cfg.ITL << "ms\n";
+        };
+        printConfig("chat", chatCfg);
+        printConfig("long_context", longContextCfg);
 
         for(const WorkloadProfile &profile : kWorkloads) {
+            const Config cfg = profile.UseLongContextConfig ?
+                longContextCfg : chatCfg;
             std::vector<BenchmarkSummary> profileSummaries;
             profileSummaries.reserve(profile.ArrivalRates.size());
 
@@ -741,6 +775,7 @@ int main(int argc, char **argv) {
                 summary.Workload = profile.Name;
                 summary.Requests = profile.RequestCount;
                 summary.CacheHitRate = profile.PrefixCacheHitRate;
+                summary.Cfg = cfg;
                 summary.ArrivalRate = arrivalRate;
                 std::uint64_t promptTokenSum = 0;
                 std::uint64_t cachedPrefixTokenSum = 0;
@@ -815,10 +850,15 @@ int main(int argc, char **argv) {
             const std::string suffix = profile.Name == "chat" ?
                 "poisson_long_tail_sweep.svg" :
                 profile.Name + "_sweep.svg";
-            writeSweepSvg(dataDirectory / suffix, profileSummaries);
+            const std::string percentSuffix = profile.Name == "chat" ?
+                "poisson_long_tail_goodput_percent.svg" :
+                profile.Name + "_goodput_percent.svg";
+            writeSweepSvg(dataDirectory / suffix, profileSummaries, false);
+            writeSweepSvg(
+                dataDirectory / percentSuffix, profileSummaries, true);
         }
 
-        writeSweepCsv(dataDirectory / "sweep.csv", summaries, cfg);
+        writeSweepCsv(dataDirectory / "sweep.csv", summaries);
         std::cout << "\nWrote sweep results to "
                   << std::filesystem::absolute(dataDirectory) << '\n';
         return 0;

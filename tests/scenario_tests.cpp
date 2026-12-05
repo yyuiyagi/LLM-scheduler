@@ -195,6 +195,7 @@ void testManualScenario(const std::filesystem::path &dataDirectory) {
     require(near(benchmark.ArrivalSpan, 3000.0) &&
         near(benchmark.Throughput, 4000.0 / 3002.6) &&
         near(benchmark.Goodput, 4000.0 / 3002.6) &&
+        near(benchmark.GoodputPercent, 100.0) &&
         near(benchmark.SlaPercent, 100.0) &&
         near(benchmark.TTFTPercent, 100.0) &&
         near(benchmark.ITLPercent, 100.0),

@@ -41,6 +41,7 @@ struct BenchmarkStats {
     double ArrivalSpan {0}; // milliseconds
     double Throughput {0}; // completed requests per second
     double Goodput {0}; // SLA-compliant completed requests per second
+    double GoodputPercent {0}; // SLA-compliant requests / all arrived requests
     double SlaPercent {0};
     double TTFTPercent {0}; // completed requests meeting TTFT SLA
     double ITLPercent {0}; // completed requests meeting average ITL SLA
@@ -165,6 +166,11 @@ inline Result CalcResult(const std::vector<Request> &reqs, double now,
             1000.0 * static_cast<double>(res.completed) / now;
         res.benchmark.Goodput =
             1000.0 * static_cast<double>(res.goodrequires) / now;
+    }
+    if(!reqs.empty()) {
+        res.benchmark.GoodputPercent =
+            100.0 * static_cast<double>(res.goodrequires) /
+            static_cast<double>(reqs.size());
     }
     if(res.completed > 0) {
         res.benchmark.SlaPercent =
