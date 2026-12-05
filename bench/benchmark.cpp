@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <sstream>
@@ -94,6 +95,21 @@ struct BenchmarkSummary {
     Result NoBatch;
     Result QueueBatch;
     Result OnePrefill;
+};
+
+struct OnePrefillVariant {
+    std::string Name;
+    OnePrefillOptions Options;
+    bool DisableBackpressure {false};
+    std::uint32_t MaxPrefillTokens {0}; // zero keeps the workload config
+};
+
+struct AblationSummary {
+    std::string Workload;
+    std::uint32_t Requests {0};
+    double ArrivalRate {0};
+    std::string Variant;
+    Result Outcome;
 };
 
 Request makeRequest(std::uint64_t id, double arrival, std::uint32_t prompt,
@@ -712,6 +728,64 @@ void writeSweepSvg(const std::filesystem::path &path,
     output << "</svg>\n";
 }
 
+const std::array<OnePrefillVariant, 9> kOnePrefillVariants {{
+    {"full_256", {}, false, 256},
+    {"full_512", {}, false, 512},
+    {"full_1024", {}, false, 1024},
+    {"without_reserved_slot",
+        OnePrefillOptions{.ReservePrefillSlot = false}, false, 256},
+    {"without_waiting_backpressure", {}, true, 256},
+    {"without_slack_priority",
+        OnePrefillOptions{.UseSlackPriority = false}, false, 256},
+    {"without_length_penalty",
+        OnePrefillOptions{.UseLengthPenalty = false}, false, 256},
+    {"without_ttft_reject",
+        OnePrefillOptions{.RejectInfeasibleTTFT = false}, false, 256},
+    {"without_prefill_pin",
+        OnePrefillOptions{.PinSelectedPrefill = false}, false, 256},
+}};
+
+bool IsAblationCase(const WorkloadProfile &profile, double arrivalRate) {
+    const bool hotChat = (profile.Name == "chat_cached_70" ||
+        profile.Name == "chat_cached_80") &&
+        (arrivalRate == 10.0 || arrivalRate == 12.0);
+    return hotChat;
+}
+
+void writeAblationCsv(const std::filesystem::path &path,
+    const std::vector<AblationSummary> &summaries) {
+    std::ofstream output(path);
+    if(!output) {
+        throw std::runtime_error("cannot create " + path.string());
+    }
+    output << "workload,requests,arrival_rate_req_s,variant,"
+              "goodput_req_s,goodput_percent,sla_percent,"
+              "ttft_p99_ms,itl_p99_ms,decode_wait_p99_ms,"
+              "ttft_pass_percent,itl_pass_percent,"
+              "wall_ms,throughput_req_s,rejected,"
+              "mean_batch,max_batch\n";
+    output << std::fixed << std::setprecision(3);
+    for(const AblationSummary &summary : summaries) {
+        const Result &result = summary.Outcome;
+        output << summary.Workload << ',' << summary.Requests << ','
+               << summary.ArrivalRate << ','
+               << summary.Variant << ','
+               << result.benchmark.Goodput << ','
+               << result.benchmark.GoodputPercent << ','
+               << result.benchmark.SlaPercent << ','
+               << result.benchmark.TTFT.P99 << ','
+               << result.benchmark.ITL.P99 << ','
+               << result.benchmark.DecodeWait.P99 << ','
+               << result.benchmark.TTFTPercent << ','
+               << result.benchmark.ITLPercent << ','
+               << result.WallTime << ','
+               << result.benchmark.Throughput << ','
+               << result.rejected << ','
+               << meanActiveBatch(result) << ','
+               << maxActiveTokens(result) << '\n';
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -727,7 +801,57 @@ int main(int argc, char **argv) {
                 static_cast<std::uint32_t>(std::stoul(argv[2]));
             longContextCfg.MaxWaitingRequests = chatCfg.MaxWaitingRequests;
         }
+        const std::string ablationFilter =
+            argc > 3 ? argv[3] : std::string {};
+        if(!ablationFilter.empty()) {
+            std::vector<AblationSummary> ablations;
+            for(const WorkloadProfile &profile : kWorkloads) {
+                const Config cfg = profile.UseLongContextConfig ?
+                    longContextCfg : chatCfg;
+                for(const double arrivalRate : profile.ArrivalRates) {
+                    if(!IsAblationCase(profile, arrivalRate)) continue;
+                    std::vector<Request> input =
+                        generateWorkload(profile, arrivalRate);
+                    input.resize(std::min<std::size_t>(500, input.size()));
+
+                    for(const OnePrefillVariant &variant :
+                        kOnePrefillVariants) {
+                        if(variant.Name != ablationFilter) continue;
+                        Config variantCfg = cfg;
+                        if(variant.MaxPrefillTokens > 0) {
+                            variantCfg.MaxPrefillTokensPerStep =
+                                variant.MaxPrefillTokens;
+                        }
+                        if(variant.DisableBackpressure) {
+                            variantCfg.MaxWaitingRequests =
+                                std::numeric_limits<std::uint32_t>::max();
+                        }
+
+                        OnePrefill scheduler(variant.Options);
+                        std::vector<Request> scheduled;
+                        std::cerr << "running ablation " << profile.Name
+                                  << " lambda=" << arrivalRate
+                                  << " variant=" << variant.Name << '\n';
+                        Result outcome = runBenchmark(
+                            scheduler, input, variantCfg, scheduled);
+                        validateResult(profile.Name + "/" + variant.Name +
+                                " lambda=" + formatRate(arrivalRate),
+                            outcome, scheduled, variantCfg);
+                        ablations.push_back({profile.Name,
+                            static_cast<std::uint32_t>(input.size()),
+                            arrivalRate, variant.Name, std::move(outcome)});
+                    }
+                }
+            }
+            writeAblationCsv(
+                dataDirectory / "one_prefill_ablation.csv", ablations);
+            std::cout << "Wrote ablation results to "
+                      << std::filesystem::absolute(dataDirectory) << '\n';
+            return 0;
+        }
+
         std::vector<BenchmarkSummary> summaries;
+        std::vector<AblationSummary> ablations;
         Nobatch noBatch;
         QueueBatch queueBatch;
         OnePrefill onePrefill;
@@ -812,6 +936,41 @@ int main(int argc, char **argv) {
                         formatRate(arrivalRate),
                     summary.OnePrefill, onePrefillRequests, cfg);
 
+                if(IsAblationCase(profile, arrivalRate)) {
+                    std::vector<Request> ablationInput(
+                        requests.begin(),
+                        requests.begin() + std::min<std::size_t>(
+                            500, requests.size()));
+                    for(const OnePrefillVariant &variant :
+                        kOnePrefillVariants) {
+                        if(!ablationFilter.empty() &&
+                            ablationFilter != variant.Name) {
+                            continue;
+                        }
+                        Config variantCfg = cfg;
+                        if(variant.MaxPrefillTokens > 0) {
+                            variantCfg.MaxPrefillTokensPerStep =
+                                variant.MaxPrefillTokens;
+                        }
+                        if(variant.DisableBackpressure) {
+                            variantCfg.MaxWaitingRequests =
+                                std::numeric_limits<std::uint32_t>::max();
+                        }
+
+                        OnePrefill variantScheduler(variant.Options);
+                        std::vector<Request> variantRequests;
+                        Result outcome = runBenchmark(variantScheduler,
+                            ablationInput, variantCfg, variantRequests);
+                        validateResult(profile.Name + "/" + variant.Name +
+                                " lambda=" + formatRate(arrivalRate),
+                            outcome, variantRequests, variantCfg);
+                        ablations.push_back({profile.Name,
+                            static_cast<std::uint32_t>(
+                                ablationInput.size()),
+                            arrivalRate, variant.Name, std::move(outcome)});
+                    }
+                }
+
                 summary.ArrivalSpan =
                     summary.NoBatch.benchmark.ArrivalSpan;
                 summary.PromptP50 =
@@ -859,6 +1018,8 @@ int main(int argc, char **argv) {
         }
 
         writeSweepCsv(dataDirectory / "sweep.csv", summaries);
+        writeAblationCsv(
+            dataDirectory / "one_prefill_ablation.csv", ablations);
         std::cout << "\nWrote sweep results to "
                   << std::filesystem::absolute(dataDirectory) << '\n';
         return 0;

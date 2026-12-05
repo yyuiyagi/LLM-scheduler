@@ -54,16 +54,16 @@
 <circle cx="805" cy="106.425" r="6" fill="#f8fafc" stroke="#dc2626" stroke-width="3"/>
 <circle cx="922.5" cy="227.025" r="6" fill="#f8fafc" stroke="#dc2626" stroke-width="3"/>
 <circle cx="1040" cy="503.1" r="6" fill="#f8fafc" stroke="#dc2626" stroke-width="3"/>
-<polyline points="100,90 217.5,90 335,90 452.5,90 570,90.45 687.5,92.925 805,96.75 922.5,114.525 1040,184.725" fill="none" stroke="#16a34a" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="100,90 217.5,90 335,90 452.5,90 570,90.45 687.5,92.925 805,95.625 922.5,114.3 1040,175.725" fill="none" stroke="#16a34a" stroke-width="4" stroke-linejoin="round" stroke-linecap="round"/>
 <circle cx="100" cy="90" r="6" fill="#f8fafc" stroke="#16a34a" stroke-width="3"/>
 <circle cx="217.5" cy="90" r="6" fill="#f8fafc" stroke="#16a34a" stroke-width="3"/>
 <circle cx="335" cy="90" r="6" fill="#f8fafc" stroke="#16a34a" stroke-width="3"/>
 <circle cx="452.5" cy="90" r="6" fill="#f8fafc" stroke="#16a34a" stroke-width="3"/>
 <circle cx="570" cy="90.45" r="6" fill="#f8fafc" stroke="#16a34a" stroke-width="3"/>
 <circle cx="687.5" cy="92.925" r="6" fill="#f8fafc" stroke="#16a34a" stroke-width="3"/>
-<circle cx="805" cy="96.75" r="6" fill="#f8fafc" stroke="#16a34a" stroke-width="3"/>
-<circle cx="922.5" cy="114.525" r="6" fill="#f8fafc" stroke="#16a34a" stroke-width="3"/>
-<circle cx="1040" cy="184.725" r="6" fill="#f8fafc" stroke="#16a34a" stroke-width="3"/>
+<circle cx="805" cy="95.625" r="6" fill="#f8fafc" stroke="#16a34a" stroke-width="3"/>
+<circle cx="922.5" cy="114.3" r="6" fill="#f8fafc" stroke="#16a34a" stroke-width="3"/>
+<circle cx="1040" cy="175.725" r="6" fill="#f8fafc" stroke="#16a34a" stroke-width="3"/>
 <line x1="610" y1="82" x2="648" y2="82" stroke="#2563eb" stroke-width="4"/>
 <text x="658" y="87" font-family="sans-serif" font-size="14" fill="#0f172a">No-batch</text>
 <line x1="755" y1="82" x2="793" y2="82" stroke="#dc2626" stroke-width="4"/>

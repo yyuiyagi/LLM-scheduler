@@ -403,11 +403,29 @@ void testOnePrefillWaitingBackpressure() {
     require(findById(requests, 2).FirstToken >
         findById(requests, 1).FirstToken,
         "waiting backpressure did not pause new prefill");
-    require(findById(requests, 2).DecodeStart >
-        findById(requests, 2).FirstToken,
-        "decode wait was not recorded");
 
     std::cout << "[PASS] one-prefill waiting backpressure\n";
+}
+
+void testOnePrefillUsesFullBatchWhenBackpressured() {
+    Config cfg = makeConfig(2, 1.0, 0.1, 1000.0, 1000.0,
+        64, 1000, 1);
+    cfg.MaxWaitingRequests = 0;
+    std::vector<Request> requests {
+        makeRequest(1, 0.0, 1, 3),
+        makeRequest(2, 0.0, 1, 3),
+        makeRequest(3, 0.0, 1, 3),
+    };
+    const std::vector<Request> original = requests;
+
+    OnePrefill scheduler;
+    const Result result = scheduler.run(requests, cfg);
+    checkCompletedWorkload(original, requests, result, cfg);
+
+    require(maxActiveBatch(result) == 2,
+        "backpressured decode did not use the full batch");
+
+    std::cout << "[PASS] one-prefill uses full batch under backpressure\n";
 }
 
 void testMaxTokenOneDoesNotDecode() {
@@ -693,6 +711,7 @@ int main() {
         testOnePrefillUsesSlackPriority();
         testOnePrefillPinsSelectedRequest();
         testOnePrefillWaitingBackpressure();
+        testOnePrefillUsesFullBatchWhenBackpressured();
         testMaxTokenOneDoesNotDecode();
         testZeroToken();
         testKvDecodeCost();

@@ -259,6 +259,7 @@ slack =
 slack 越小优先级越高；长度项会降低长 prompt 的优先级。选中一个请求后，调度器持续处理它直到 prefill 完成，避免多个长 prompt 每步轮换而都错过 deadline。
 
 OnePrefill 仅在 `waiting.size() <= MaxWaitingRequests` 时选择新的 prefill 请求，用于限制尚未获得 decode slot 的首 token 积压。
+如果 waiting 超过阈值且当前没有活跃 prefill，本 step 不再预留 decode slot，直接使用完整 `MaxBatch`。
 
 当前结果：
 
@@ -299,6 +300,24 @@ benchmark 图展示的是 SLA Goodput，而不是 wall time。OnePrefill 会 rej
 4. 最后一个 prefill chunk 可以作为 commit point：decode 槽不足时暂不完成 prefill，避免先返回首 token、再等待很久。
 5. 用 ITL slack 限制每步新增的 prefill token 数；固定 256 token 最多会给该 step 增加 `38.4 ms`。
 6. 过载时不要把已经无法满足 ITL 的请求继续作为 SLO 请求服务；应降级、抢占或拒绝，否则它们会长期占用 KV 和 decode slot。
+
+### 策略消融
+
+消融使用 70%/80% cached chat 在 λ=10/12 的前 500 个同种子请求：
+
+| Variant | 70/10 | 70/12 | 80/10 | 80/12 |
+|---|---:|---:|---:|---:|
+| full 256 | 93.80% | 87.00% | 98.60% | 93.80% |
+| full 512 | 94.40% | 88.00% | 98.40% | 93.60% |
+| full 1024 | 94.60% | 88.40% | 98.60% | 93.40% |
+| no reserved slot | 93.80% | 87.00% | 98.60% | 93.80% |
+| no waiting backpressure | 91.80% | 85.20% | 98.80% | 93.40% |
+| no slack priority | 95.00% | 89.60% | 99.20% | 94.00% |
+| no length penalty | 93.80% | 86.80% | 98.40% | 93.00% |
+| no TTFT reject | 65.20% | 31.80% | 95.20% | 67.00% |
+| no prefill pin | 93.40% | 86.80% | 98.60% | 93.40% |
+
+表中数值为 GoodputPercent。TTFT reject 和 waiting backpressure 是主要收益来源；固定 reserved slot 在当前 `MaxWaitingRequests=0` 下无差异；slack priority 与 length penalty 没有测出正收益；prefill pin 有很小正收益。512/1024 token 的单步 prefill 只在高 cache-hit 的一部分场景有效，并会增加 ITL 风险，暂时保留 256。
 
 ## 参考资料
 

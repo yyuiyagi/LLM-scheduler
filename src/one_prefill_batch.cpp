@@ -16,13 +16,15 @@ double EstimatePrefillTime(const Request &request, const Config &cfg) {
     return uncached * cfg.PrefillTime + chunks * cfg.BaseTime;
 }
 
-double PrefillSlack(const Request &request, double now, const Config &cfg) {
+double PrefillSlack(const Request &request, double now, const Config &cfg,
+    bool useLengthPenalty) {
     const std::uint32_t uncached =
         request.PromptLen - request.CachedPrefixTokens;
     const double deadline = request.Arrival + cfg.TTFT;
     // Larger slack means lower priority. The length term discounts long prompts.
-    return deadline - (now + EstimatePrefillTime(request, cfg)) +
-        cfg.PrefillLengthPenalty * uncached;
+    const double penalty = useLengthPenalty ?
+        cfg.PrefillLengthPenalty * uncached : 0.0;
+    return deadline - (now + EstimatePrefillTime(request, cfg)) + penalty;
 }
 
 bool CanMeetTTFT(const Request &request, double now, const Config &cfg) {
@@ -31,6 +33,8 @@ bool CanMeetTTFT(const Request &request, double now, const Config &cfg) {
 }
 
 } // namespace
+
+OnePrefill::OnePrefill(OnePrefillOptions options) : Options(options) {}
 
 Result OnePrefill::run(std::vector<Request> &reqs, Config Cfg){
     if(Cfg.MaxBatch <= 0 || Cfg.KvBlockSize == 0 ||
@@ -48,13 +52,10 @@ Result OnePrefill::run(std::vector<Request> &reqs, Config Cfg){
     std::uint32_t SumBlocks = 0;
     std::uint32_t n = reqs.size(), i = 0; // [0, i-1] have arrived
     std::uint32_t m = Cfg.MaxBatch;
-    std::uint32_t decodeLimit = m > 1 ? m - 1 : 1;
     std::vector<Request*> decoding, queueing;
     std::queue<Request*> waiting;
 
     Request* prefilling = nullptr;
-
-
     while(i < n || queueing.size() || waiting.size() || decoding.size() ||
         prefilling != nullptr) {
         if((i < n && reqs[i].Arrival <= now) ||
@@ -85,6 +86,10 @@ Result OnePrefill::run(std::vector<Request> &reqs, Config Cfg){
             continue;
         }
 
+        const bool mayPrefill = prefilling != nullptr ||
+            (waiting.size() <= Cfg.MaxWaitingRequests && !queueing.empty());
+        const std::uint32_t decodeLimit =
+            Options.ReservePrefillSlot && mayPrefill && m > 1 ? m - 1 : m;
         while(waiting.size() && decoding.size() < decodeLimit) {
             Request* x = waiting.front();
             x->DecodeStart = now;
@@ -93,11 +98,16 @@ Result OnePrefill::run(std::vector<Request> &reqs, Config Cfg){
             waiting.pop();
         }
 
-        erase_if(queueing, [&](Request *request) {
-            if(CanMeetTTFT(*request, now, Cfg)) return false;
-            request->Stat = ReqStat::Rejected;
-            return true;
-        });
+        if(Options.RejectInfeasibleTTFT) {
+            erase_if(queueing, [&](Request *request) {
+                if(request->PrefillAdmitted ||
+                    CanMeetTTFT(*request, now, Cfg)) {
+                    return false;
+                }
+                request->Stat = ReqStat::Rejected;
+                return true;
+            });
+        }
 
         std::vector<double*> Nowptr;
         std::uint32_t Active = decoding.size(), Skvblocks = 0;
@@ -111,6 +121,7 @@ Result OnePrefill::run(std::vector<Request> &reqs, Config Cfg){
                 SumBlocks -= BlockManager::CalcBlocks(
                     x->PromptLen + x->MaxToken);
                 x->blocks.release();
+                x->PrefillAdmitted = false;
             }
         }
         erase_if(decoding,[](Request *a){ return a->Generated == a->MaxToken; });
@@ -124,14 +135,21 @@ Result OnePrefill::run(std::vector<Request> &reqs, Config Cfg){
                 if(waiting.size() > Cfg.MaxWaitingRequests) break;
 
                 Request *selected = nullptr;
-                double selectedSlack = std::numeric_limits<double>::infinity();
+                double selectedSlack =
+                    std::numeric_limits<double>::infinity();
                 for(Request *request : queueing) {
                     const std::uint32_t required = BlockManager::CalcBlocks(
                         request->PromptLen + request->MaxToken);
-                    if(required + SumBlocks > Cfg.KvBlockCapacity) continue;
+                    if(!request->PrefillAdmitted &&
+                        required + SumBlocks > Cfg.KvBlockCapacity) {
+                        continue;
+                    }
 
-                    const double slack = PrefillSlack(*request, now, Cfg);
-                    if(selected == nullptr || slack < selectedSlack) {
+                    const double slack = Options.UseSlackPriority ?
+                        PrefillSlack(*request, now, Cfg,
+                            Options.UseLengthPenalty) : 0.0;
+                    if(selected == nullptr ||
+                        (Options.UseSlackPriority && slack < selectedSlack)) {
                         selected = request;
                         selectedSlack = slack;
                     }
@@ -141,10 +159,13 @@ Result OnePrefill::run(std::vector<Request> &reqs, Config Cfg){
                 prefilling = selected;
                 erase_if(queueing,
                     [selected](Request *request) { return request == selected; });
-                selected->Prefilled = selected->CachedPrefixTokens;
-                selected->blocks.append(selected->CachedPrefixTokens);
-                SumBlocks += BlockManager::CalcBlocks(
-                    selected->PromptLen + selected->MaxToken);
+                if(!selected->PrefillAdmitted) {
+                    selected->Prefilled = selected->CachedPrefixTokens;
+                    selected->blocks.append(selected->CachedPrefixTokens);
+                    SumBlocks += BlockManager::CalcBlocks(
+                        selected->PromptLen + selected->MaxToken);
+                    selected->PrefillAdmitted = true;
+                }
             }
 
             Request *request = prefilling;
@@ -175,12 +196,18 @@ Result OnePrefill::run(std::vector<Request> &reqs, Config Cfg){
                     SumBlocks -= BlockManager::CalcBlocks(
                         request->PromptLen + request->MaxToken);
                     request->blocks.release();
+                    request->PrefillAdmitted = false;
                 }
                 else {
                     request->Stat = ReqStat::Waiting;
                     waiting.push(request);
                 }
                 prefilling = nullptr;
+            }
+            else if(!Options.PinSelectedPrefill) {
+                queueing.push_back(request);
+                prefilling = nullptr;
+                break;
             }
         }
 

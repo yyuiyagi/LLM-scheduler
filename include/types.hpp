@@ -24,6 +24,7 @@ struct Request {
     double Finish;
     ReqStat Stat {ReqStat::Waiting};
     BlockManager blocks;
+    bool PrefillAdmitted {false};
 };
 
 struct Config {
