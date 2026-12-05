@@ -319,6 +319,12 @@ benchmark 图展示的是 SLA Goodput，而不是 wall time。OnePrefill 会 rej
 
 表中数值为 GoodputPercent。TTFT reject 和 waiting backpressure 是主要收益来源；固定 reserved slot 在当前 `MaxWaitingRequests=0` 下无差异；slack priority 与 length penalty 没有测出正收益；prefill pin 有很小正收益。512/1024 token 的单步 prefill 只在高 cache-hit 的一部分场景有效，并会增加 ITL 风险，暂时保留 256。
 
+### TunedPrefill
+
+`TunedPrefill` 将消融结果固化为独立实现：FIFO prefill、TTFT 可行性拒绝、waiting backpressure、选中后 pin，并在 waiting 已满时使用完整 decode batch。它不包含 slack priority、长度惩罚或运行时策略开关。
+
+slack 在当前 workload 中收益很小，原因是全部请求具有相同 TTFT，基础 deadline 的顺序基本等于到达顺序；实际 prefill 时间已经反映 prompt 长度，`0.01 ms/token` 的额外惩罚只占 `0.15 ms/token` prefill 成本的约 6.7%。在 waiting backpressure 和 prefill pin 生效后，真正需要改变顺序的场景已经很少，瓶颈转为准入和 decode 槽反馈。
+
 ## 参考资料
 
 - [PagedAttention / vLLM](https://arxiv.org/abs/2309.06180)

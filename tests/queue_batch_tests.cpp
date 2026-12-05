@@ -1,6 +1,7 @@
 #include "include/no_batch.hpp"
 #include "include/queue_batch.hpp"
 #include "include/one_prefill_batch.hpp"
+#include "include/tuned_prefill_batch.hpp"
 #include "include/block.hpp"
 
 #include <algorithm>
@@ -666,6 +667,44 @@ std::vector<Request> generateRandomWorkload(std::uint32_t count,
     return requests;
 }
 
+void testTunedPrefillMatchesFifoPolicy() {
+    const Config cfg = makeConfig(8, 0.05, 0.002, 1000.0, 1000.0,
+        64, 1'000'000, 128);
+    const std::vector<Request> input = generateRandomWorkload(200, 17);
+    std::vector<Request> referenceRequests = input;
+    std::vector<Request> tunedRequests = input;
+
+    OnePrefill referenceScheduler(OnePrefillOptions{
+        .UseSlackPriority = false,
+        .UseLengthPenalty = false,
+    });
+    TunedPrefill tunedScheduler;
+    const Result reference =
+        referenceScheduler.run(referenceRequests, cfg);
+    const Result tuned = tunedScheduler.run(tunedRequests, cfg);
+    checkCompletedWorkload(input, referenceRequests, reference, cfg);
+    checkCompletedWorkload(input, tunedRequests, tuned, cfg);
+
+    require(near(reference.WallTime, tuned.WallTime) &&
+        reference.Steps.size() == tuned.Steps.size() &&
+        reference.rejected == tuned.rejected,
+        "tuned prefill differs from FIFO OnePrefill policy");
+    for(const Request &before : input) {
+        const Request &referenceRequest =
+            findById(referenceRequests, before.id);
+        const Request &tunedRequest = findById(tunedRequests, before.id);
+        require(referenceRequest.Stat == tunedRequest.Stat,
+            "tuned prefill outcome differs");
+        if(referenceRequest.Stat == ReqStat::Finished) {
+            require(near(referenceRequest.FirstToken, tunedRequest.FirstToken) &&
+                near(referenceRequest.Finish, tunedRequest.Finish),
+                "tuned prefill timing differs");
+        }
+    }
+
+    std::cout << "[PASS] tuned prefill matches FIFO policy\n";
+}
+
 void testRandomizedInvariants() {
     const Config cfg = makeConfig(8, 0.05, 0.002, 1000.0, 1000.0,
         64, 1'000'000, 128);
@@ -674,19 +713,24 @@ void testRandomizedInvariants() {
         std::vector<Request> firstRequests = input;
         std::vector<Request> secondRequests = input;
         std::vector<Request> onePrefillRequests = input;
+        std::vector<Request> tunedRequests = input;
 
         QueueBatch firstScheduler;
         QueueBatch secondScheduler;
         OnePrefill onePrefillScheduler;
+        TunedPrefill tunedScheduler;
         const Result firstResult = firstScheduler.run(firstRequests, cfg);
         const Result secondResult = secondScheduler.run(secondRequests, cfg);
         const Result onePrefillResult =
             onePrefillScheduler.run(onePrefillRequests, cfg);
+        const Result tunedResult = tunedScheduler.run(tunedRequests, cfg);
         try {
             checkCompletedWorkload(input, firstRequests, firstResult, cfg);
             checkCompletedWorkload(input, secondRequests, secondResult, cfg);
             checkCompletedWorkload(input, onePrefillRequests,
                 onePrefillResult, cfg);
+            checkCompletedWorkload(input, tunedRequests,
+                tunedResult, cfg);
         } catch(const std::exception &error) {
             throw std::runtime_error("seed " + std::to_string(seed) +
                 ": " + error.what());
@@ -719,6 +763,7 @@ int main() {
         testBlockAccounting();
         testChunkedPrefill();
         testKvCapacityAndRejection();
+        testTunedPrefillMatchesFifoPolicy();
         testRandomizedInvariants();
         testFifoOrder();
         std::cout << "All queue_batch tests passed.\n";

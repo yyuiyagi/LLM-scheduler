@@ -1,7 +1,7 @@
 # LLM Scheduler
 
-用于比较 no-batch、FIFO continuous batching 和 prefill-reserved batching 的
-LLM 离散事件模拟器。
+用于比较 no-batch、FIFO continuous batching、OnePrefill 消融调度器和
+TunedPrefill 的 LLM 离散事件模拟器。
 
 ## 代码耗时约定
 
@@ -63,7 +63,7 @@ make benchmark
 ./build/compare_benchmark build/benchmark
 ```
 
-benchmark 会分别运行 no-batch、QueueBatch 和 OnePrefill，三者使用相同的请求副本与配置。
+benchmark 会分别运行 no-batch、QueueBatch、OnePrefill 和 TunedPrefill，四者使用相同的请求副本与配置。
 第二个参数可覆盖 OnePrefill 的 waiting backpressure 阈值：
 
 ```bash
@@ -108,11 +108,14 @@ include/
   no_batch.hpp
   queue_batch.hpp
   one_prefill_batch.hpp
+  tuned_prefill_batch.hpp
 src/
   no_batch.cpp
   queue_batch.cpp    FIFO batching、chunked prefill 和 KV 准入
   one_prefill_batch.cpp
                      decode 最多使用 MaxBatch - 1，保留一个 prefill 位置
+  tuned_prefill_batch.cpp
+                     FIFO prefill、TTFT reject、waiting backpressure 和 pin
 tests/
   scenario_tests.cpp
   queue_batch_tests.cpp
@@ -234,6 +237,7 @@ Prompt P50/P99 为 8,183/54,110，Output P50/P99 为 456/3,238。`long_context_c
 - OnePrefill 使用 slack 排序、逐 prompt 连续 prefill 和 waiting backpressure，将失败主要转化为 reject。
 - 70% 缓存、λ=12 时，OnePrefill 的 Goodput 为 10.395 req/s，TTFT/ITL P99 为 190.1/26.9 ms。
 - 80% 缓存、λ=12 时，OnePrefill 的 Goodput 为 10.927 req/s，TTFT/ITL P99 为 187.1/21.3 ms。
+- 消融后单独实现的 TunedPrefill 在相同场景达到 11.036 req/s，Goodput 百分比从 94.60% 提升到 95.55%。
 - 独立 long-context SLA 下，cold long-context、λ=0.25 时 OnePrefill Goodput 达到 0.180 req/s；高负载时仍因队列增长而下降。
 - cached long-context、λ=1 时 OnePrefill Goodput 为 0.713 req/s，TTFT/ITL P99 为 3,426.6/58.8 ms，拒绝率为 14.80%。
 - cached long-context、λ=4 时 OnePrefill Goodput 为 0.404 req/s，拒绝率为 75.00%；高负载主要通过拒绝保护已接受请求的 SLA。
@@ -266,3 +270,41 @@ Prompt P50/P99 为 8,183/54,110，Output P50/P99 为 456/3,238。`long_context_c
 - 512/1024 prefill token 对 70% 命中略有提升，但在 80% 命中下会降低 SLA，因此暂不替代默认 256。
 
 完整消融指标见 [one_prefill_ablation.csv](bench/results/one_prefill_ablation.csv)。
+
+### TunedPrefill
+
+`TunedPrefill` 是消融后单独实现的稳定版本：
+
+- FIFO 选择下一个 prefill 请求；
+- TTFT 不可行直接 reject；
+- `MaxWaitingRequests` backpressure；
+- 选中后持续 prefill 到完成；
+- waiting 满时使用完整 decode batch；
+- 不使用 slack priority 和长度惩罚。
+
+与 OnePrefill 相比：
+
+| Workload | λ | OnePrefill GP / GP% | Tuned GP / GP% | OnePrefill TTFT/ITL P99 | Tuned TTFT/ITL P99 |
+|---|---:|---:|---:|---:|---:|
+| 70% cached | 8 | 7.544 / 96.85% | 7.595 / 97.50% | 183.2 / 21.8 | 183.1 / 23.1 |
+| 70% cached | 10 | 9.187 / 94.95% | 9.284 / 95.95% | 185.6 / 26.2 | 185.4 / 26.3 |
+| 70% cached | 12 | 10.395 / 90.10% | 10.496 / 91.00% | 190.1 / 26.9 | 189.3 / 26.1 |
+| 70% cached | 16 | 11.205 / 73.85% | 11.823 / 77.80% | 192.3 / 25.4 | 192.0 / 26.3 |
+| 80% cached | 10 | 9.562 / 98.75% | 9.596 / 99.10% | 174.3 / 19.6 | 168.1 / 19.8 |
+| 80% cached | 12 | 10.927 / 94.60% | 11.036 / 95.55% | 187.1 / 21.3 | 182.5 / 21.5 |
+| 80% cached | 16 | 12.305 / 80.95% | 12.661 / 82.75% | 191.6 / 20.7 | 191.0 / 22.3 |
+| cold long | 1 | 0.418 / 46.80% | 0.461 / 51.60% | 3,659.7 / 54.6 | 3,642.4 / 55.2 |
+| cold long | 4 | 0.186 / 6.20% | 0.526 / 17.40% | 4,151.5 / 65.2 | 3,387.0 / 58.4 |
+| cached long | 1 | 0.713 / 81.40% | 0.733 / 83.60% | 3,426.6 / 58.8 | 3,407.9 / 58.8 |
+| cached long | 2 | 0.623 / 38.80% | 0.749 / 46.20% | 3,672.9 / 58.3 | 3,714.4 / 59.0 |
+| cached long | 4 | 0.404 / 14.60% | 0.669 / 23.80% | 3,977.8 / 65.0 | 3,510.3 / 50.7 |
+
+Goodput、TTFT 和 ITL 的四调度器对比已经合并进全部 Goodput 图和 Goodput 百分比图。
+
+### 为什么 slack 没有明显作用
+
+当前所有请求使用相同的 TTFT SLA，因此基础 deadline 基本就是 `Arrival + TTFT`。当 prefill 成本接近时，slack 排序会退化为到达时间排序。
+
+长度惩罚 `0.01 ms/token` 相对于 `0.15 ms/token` 的 prefill 成本只有约 6.7%，通常只能改变非常接近的候选顺序。更关键的是，waiting backpressure 生效后，每次通常只有一个候选 prefill，选中后又会 pin 到完成，因此优先级决策的机会很少。
+
+长 prompt 的阻塞作用已经被实际 prefill 时长和 TTFT reject 直接反映，额外静态排序很难再带来收益。benchmark 中 FIFO 甚至略好，说明当前瓶颈是准入和 decode backpressure，而不是候选顺序。

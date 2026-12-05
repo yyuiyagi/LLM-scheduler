@@ -1,6 +1,7 @@
 #include "include/no_batch.hpp"
 #include "include/one_prefill_batch.hpp"
 #include "include/queue_batch.hpp"
+#include "include/tuned_prefill_batch.hpp"
 
 #include <algorithm>
 #include <array>
@@ -95,6 +96,7 @@ struct BenchmarkSummary {
     Result NoBatch;
     Result QueueBatch;
     Result OnePrefill;
+    Result TunedPrefill;
 };
 
 struct OnePrefillVariant {
@@ -453,12 +455,20 @@ void writeSweepCsv(const std::filesystem::path &path,
               "one_prefill_peak_kv_blocks,"
               "one_prefill_peak_reserved_kv_blocks,"
               "one_prefill_prefill_chunks,"
-              "one_prefill_preemptions,one_prefill_rejected\n";
+              "one_prefill_preemptions,one_prefill_rejected,"
+              "tuned_prefill_wall_ms,tuned_prefill_goodput_req_s,"
+              "tuned_prefill_goodput_percent,tuned_prefill_sla_percent,"
+              "tuned_prefill_ttft_p99_ms,tuned_prefill_itl_p99_ms,"
+              "tuned_prefill_decode_wait_p99_ms,"
+              "tuned_prefill_ttft_pass_percent,"
+              "tuned_prefill_itl_pass_percent,"
+              "tuned_prefill_rejected\n";
     output << std::fixed << std::setprecision(3);
     for(const BenchmarkSummary &summary : summaries) {
         const Result &noBatch = summary.NoBatch;
         const Result &queueBatch = summary.QueueBatch;
         const Result &onePrefill = summary.OnePrefill;
+        const Result &tunedPrefill = summary.TunedPrefill;
         output << summary.Workload << ',' << summary.CacheHitRate << ','
                << summary.RealizedCacheHitRate << ','
                << summary.ArrivalRate << ',' << summary.Requests << ','
@@ -586,7 +596,17 @@ void writeSweepCsv(const std::filesystem::path &path,
                << onePrefill.benchmark.PeakReservedKvBlocks << ','
                << onePrefill.benchmark.PrefillChunks << ','
                << onePrefill.preemptions << ','
-               << onePrefill.rejected << '\n';
+               << onePrefill.rejected << ','
+               << tunedPrefill.WallTime << ','
+               << tunedPrefill.benchmark.Goodput << ','
+               << tunedPrefill.benchmark.GoodputPercent << ','
+               << tunedPrefill.benchmark.SlaPercent << ','
+               << tunedPrefill.benchmark.TTFT.P99 << ','
+               << tunedPrefill.benchmark.ITL.P99 << ','
+               << tunedPrefill.benchmark.DecodeWait.P99 << ','
+               << tunedPrefill.benchmark.TTFTPercent << ','
+               << tunedPrefill.benchmark.ITLPercent << ','
+               << tunedPrefill.rejected << '\n';
     }
 }
 
@@ -614,6 +634,7 @@ void writeSweepSvg(const std::filesystem::path &path,
                 summary.NoBatch.benchmark.Goodput,
                 summary.QueueBatch.benchmark.Goodput,
                 summary.OnePrefill.benchmark.Goodput,
+                summary.TunedPrefill.benchmark.Goodput,
             });
         }
         maxValue = std::ceil(maxValue);
@@ -703,19 +724,24 @@ void writeSweepSvg(const std::filesystem::path &path,
     writeSeries("#2563eb", &BenchmarkSummary::NoBatch);
     writeSeries("#dc2626", &BenchmarkSummary::QueueBatch);
     writeSeries("#16a34a", &BenchmarkSummary::OnePrefill);
+    writeSeries("#7c3aed", &BenchmarkSummary::TunedPrefill);
 
-    output << "<line x1=\"610\" y1=\"82\" x2=\"648\" y2=\"82\" "
+    output << "<line x1=\"430\" y1=\"82\" x2=\"468\" y2=\"82\" "
               "stroke=\"#2563eb\" stroke-width=\"4\"/>\n";
-    output << "<text x=\"658\" y=\"87\" font-family=\"sans-serif\" "
+    output << "<text x=\"478\" y=\"87\" font-family=\"sans-serif\" "
               "font-size=\"14\" fill=\"#0f172a\">No-batch</text>\n";
-    output << "<line x1=\"755\" y1=\"82\" x2=\"793\" y2=\"82\" "
+    output << "<line x1=\"565\" y1=\"82\" x2=\"603\" y2=\"82\" "
               "stroke=\"#dc2626\" stroke-width=\"4\"/>\n";
-    output << "<text x=\"803\" y=\"87\" font-family=\"sans-serif\" "
+    output << "<text x=\"613\" y=\"87\" font-family=\"sans-serif\" "
               "font-size=\"14\" fill=\"#0f172a\">Queue-batch</text>\n";
-    output << "<line x1=\"910\" y1=\"82\" x2=\"948\" y2=\"82\" "
+    output << "<line x1=\"720\" y1=\"82\" x2=\"758\" y2=\"82\" "
               "stroke=\"#16a34a\" stroke-width=\"4\"/>\n";
-    output << "<text x=\"958\" y=\"87\" font-family=\"sans-serif\" "
+    output << "<text x=\"768\" y=\"87\" font-family=\"sans-serif\" "
               "font-size=\"14\" fill=\"#0f172a\">One-prefill</text>\n";
+    output << "<line x1=\"875\" y1=\"82\" x2=\"913\" y2=\"82\" "
+              "stroke=\"#7c3aed\" stroke-width=\"4\"/>\n";
+    output << "<text x=\"923\" y=\"87\" font-family=\"sans-serif\" "
+              "font-size=\"14\" fill=\"#0f172a\">Tuned</text>\n";
     output << "<text x=\"570\" y=\"625\" text-anchor=\"middle\" "
               "font-family=\"sans-serif\" font-size=\"15\" fill=\"#334155\">"
               "Poisson arrival rate lambda (requests/second)</text>\n";
@@ -855,6 +881,7 @@ int main(int argc, char **argv) {
         Nobatch noBatch;
         QueueBatch queueBatch;
         OnePrefill onePrefill;
+        TunedPrefill tunedPrefill;
 
         std::cout << std::fixed << std::setprecision(3);
         const auto printConfig = [](const std::string &name,
@@ -920,12 +947,15 @@ int main(int argc, char **argv) {
                 std::vector<Request> noBatchRequests;
                 std::vector<Request> queueBatchRequests;
                 std::vector<Request> onePrefillRequests;
+                std::vector<Request> tunedPrefillRequests;
                 summary.NoBatch = runBenchmark(
                     noBatch, requests, cfg, noBatchRequests);
                 summary.QueueBatch = runBenchmark(
                     queueBatch, requests, cfg, queueBatchRequests);
                 summary.OnePrefill = runBenchmark(
                     onePrefill, requests, cfg, onePrefillRequests);
+                summary.TunedPrefill = runBenchmark(
+                    tunedPrefill, requests, cfg, tunedPrefillRequests);
                 validateResult(profile.Name + "/no_batch lambda=" +
                         formatRate(arrivalRate),
                     summary.NoBatch, noBatchRequests, cfg);
@@ -935,6 +965,9 @@ int main(int argc, char **argv) {
                 validateResult(profile.Name + "/one_prefill lambda=" +
                         formatRate(arrivalRate),
                     summary.OnePrefill, onePrefillRequests, cfg);
+                validateResult(profile.Name + "/tuned_prefill lambda=" +
+                        formatRate(arrivalRate),
+                    summary.TunedPrefill, tunedPrefillRequests, cfg);
 
                 if(IsAblationCase(profile, arrivalRate)) {
                     std::vector<Request> ablationInput(
@@ -997,6 +1030,7 @@ int main(int argc, char **argv) {
                 printMetrics("no_batch", current.NoBatch);
                 printMetrics("queue_batch", current.QueueBatch);
                 printMetrics("one_prefill", current.OnePrefill);
+                printMetrics("tuned_prefill", current.TunedPrefill);
                 std::cout << " speedup="
                           << current.NoBatch.WallTime /
                                 current.QueueBatch.WallTime
