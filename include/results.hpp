@@ -17,6 +17,7 @@ struct StepRes {
     double PrefillTime {0}; // milliseconds charged to prompt work
     double KvLoadTime {0}; // milliseconds charged to KV streaming
     double KvComputeTime {0}; // milliseconds charged to KV attention
+    std::uint64_t ReservedKvBlocks {0}; // admitted request reservations
 };
 
 struct DistributionStats {
@@ -33,11 +34,16 @@ struct BenchmarkStats {
     DistributionStats PromptTokens;
     DistributionStats OutputTokens;
     DistributionStats TTFT;
+    DistributionStats ITL;
+    DistributionStats DecodeWait;
     DistributionStats Latency;
 
     double ArrivalSpan {0}; // milliseconds
     double Throughput {0}; // completed requests per second
+    double Goodput {0}; // SLA-compliant completed requests per second
     double SlaPercent {0};
+    double TTFTPercent {0}; // completed requests meeting TTFT SLA
+    double ITLPercent {0}; // completed requests meeting average ITL SLA
     double PrefillTime {0}; // milliseconds, summed from prefill chunks
     double DecodeTime {0}; // milliseconds, Times minus PrefillTime
     double KvLoadTime {0}; // milliseconds spent streaming decode KV
@@ -52,9 +58,11 @@ struct BenchmarkStats {
     std::uint64_t DecodeKvBlocks {0};
     std::uint64_t PeakDecodeKvBlocksPerStep {0};
     std::uint64_t PeakResidentKvBlocks {0};
+    std::uint64_t PeakReservedKvBlocks {0};
     std::uint32_t KvBlockSize {0};
     std::uint64_t KvBlockCapacity {0};
     double PeakKvCachePercent {0};
+    double PeakReservedKvCachePercent {0};
 };
 
 struct Result { // benchmark information
@@ -106,19 +114,35 @@ inline Result CalcResult(const std::vector<Request> &reqs, double now,
     std::vector<double> promptTokens;
     std::vector<double> outputTokens;
     std::vector<double> ttft;
+    std::vector<double> itl;
+    std::vector<double> decodeWait;
     std::vector<double> latency;
+    std::uint64_t ttftCompliant = 0;
+    std::uint64_t itlCompliant = 0;
     promptTokens.reserve(reqs.size());
     outputTokens.reserve(reqs.size());
     ttft.reserve(reqs.size());
+    itl.reserve(reqs.size());
+    decodeWait.reserve(reqs.size());
     latency.reserve(reqs.size());
 
     for(const Request &x : reqs) {
         if(x.Generated == x.MaxToken) {
             res.completed++; // finish request
-            if(chk(x, Cfg)) res.goodrequires++;
+            const bool ttftOk = x.FirstToken - x.Arrival <= Cfg.TTFT;
+            const bool itlOk = x.MaxToken <= 1 ||
+                (x.Finish - x.FirstToken) / (x.MaxToken - 1) <= Cfg.ITL;
+            if(ttftOk) ttftCompliant++;
+            if(itlOk) itlCompliant++;
+            if(ttftOk && itlOk) res.goodrequires++;
             promptTokens.push_back(x.PromptLen);
             outputTokens.push_back(x.MaxToken);
             ttft.push_back(x.FirstToken - x.Arrival);
+            if(x.MaxToken > 1) {
+                itl.push_back(
+                    (x.Finish - x.FirstToken) / (x.MaxToken - 1));
+                decodeWait.push_back(x.DecodeStart - x.FirstToken);
+            }
             latency.push_back(x.Finish - x.Arrival);
         }
         if(x.Stat == ReqStat::Rejected) res.rejected++;
@@ -130,6 +154,8 @@ inline Result CalcResult(const std::vector<Request> &reqs, double now,
     res.benchmark.PromptTokens = CalcDistribution(std::move(promptTokens));
     res.benchmark.OutputTokens = CalcDistribution(std::move(outputTokens));
     res.benchmark.TTFT = CalcDistribution(std::move(ttft));
+    res.benchmark.ITL = CalcDistribution(std::move(itl));
+    res.benchmark.DecodeWait = CalcDistribution(std::move(decodeWait));
     res.benchmark.Latency = CalcDistribution(std::move(latency));
     if(!reqs.empty()) {
         res.benchmark.ArrivalSpan = reqs.back().Arrival - reqs.front().Arrival;
@@ -137,10 +163,18 @@ inline Result CalcResult(const std::vector<Request> &reqs, double now,
     if(now > 0) {
         res.benchmark.Throughput =
             1000.0 * static_cast<double>(res.completed) / now;
+        res.benchmark.Goodput =
+            1000.0 * static_cast<double>(res.goodrequires) / now;
     }
     if(res.completed > 0) {
         res.benchmark.SlaPercent =
             100.0 * static_cast<double>(res.goodrequires) /
+            static_cast<double>(res.completed);
+        res.benchmark.TTFTPercent =
+            100.0 * static_cast<double>(ttftCompliant) /
+            static_cast<double>(res.completed);
+        res.benchmark.ITLPercent =
+            100.0 * static_cast<double>(itlCompliant) /
             static_cast<double>(res.completed);
     }
 
@@ -151,6 +185,8 @@ inline Result CalcResult(const std::vector<Request> &reqs, double now,
         res.benchmark.KvComputeTime += step.KvComputeTime;
         res.benchmark.PeakResidentKvBlocks = std::max(
             res.benchmark.PeakResidentKvBlocks, step.ResidentKvBlocks);
+        res.benchmark.PeakReservedKvBlocks = std::max(
+            res.benchmark.PeakReservedKvBlocks, step.ReservedKvBlocks);
         if(step.PrefillTokens > 0) res.benchmark.PrefillChunks++;
         if(step.Active > 0) {
             res.benchmark.DecodeSteps++;
@@ -177,6 +213,9 @@ inline Result CalcResult(const std::vector<Request> &reqs, double now,
     if(Cfg.KvBlockCapacity > 0) {
         res.benchmark.PeakKvCachePercent = 100.0 *
             static_cast<double>(res.benchmark.PeakResidentKvBlocks) /
+            static_cast<double>(Cfg.KvBlockCapacity);
+        res.benchmark.PeakReservedKvCachePercent = 100.0 *
+            static_cast<double>(res.benchmark.PeakReservedKvBlocks) /
             static_cast<double>(Cfg.KvBlockCapacity);
     }
     return res;

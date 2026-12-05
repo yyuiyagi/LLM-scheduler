@@ -17,8 +17,10 @@ struct Request {
     std::uint32_t MaxToken; // total output tokens, including the prefill token
     std::uint32_t Generated {0};
     std::uint32_t Prefilled {0};
+    std::uint32_t CachedPrefixTokens {0}; // cached prompt prefix skipped by prefill
     double Arrival;
     double FirstToken;
+    double DecodeStart;
     double Finish;
     ReqStat Stat {ReqStat::Waiting};
     BlockManager blocks;
@@ -34,15 +36,18 @@ struct Config {
     std::uint32_t KvBlockSize {0}; // tokens per KV block;
     std::uint32_t KvBlockCapacity {0}; // resident blocks
     std::uint32_t MaxPrefillTokensPerStep {0};
+    std::uint32_t MaxWaitingRequests {0};
     double KvLoadTime {0}; // milliseconds to stream one block (decode)
     double KvComputeTime {0}; // milliseconds of attention work per block (decode)
+    double TTFTSafetyMargin {10.0}; // admission-estimate safety margin, ms
+    double PrefillLengthPenalty {0.01}; // slack penalty per uncached token, ms
     // decode m tokens time : BaseTime + sum num_kvcache * (KvLoadTime + KvComputeTime)
     // prefill m tokens time : m * PrefillTime
 };
 
 // Approximation for Llama-3.1-8B, BF16 KV cache, 64-token blocks on A100
-// 80GB. See docs/algorithm.md for parameter and implementation details.
+// 80GB.
 const Config CFG = {
     32, 5.0, 0.15, 200, 50,
-    64, 6144, 1024, 0.0055, 0.0010,
+    64, 6144, 256, 0, 0.0055, 0.0010, 10.0, 0.01,
 };

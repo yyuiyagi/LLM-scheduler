@@ -10,10 +10,11 @@ TEST_DATA_DIR := $(BUILD_DIR)/test-data
 BENCH_DATA_DIR := $(BUILD_DIR)/benchmark
 NO_BATCH_SOURCES := src/no_batch.cpp tests/scenario_tests.cpp
 QUEUE_BATCH_SOURCES := src/no_batch.cpp src/queue_batch.cpp \
-	tests/queue_batch_tests.cpp
-BENCH_SOURCES := src/no_batch.cpp src/queue_batch.cpp bench/benchmark.cpp
+	src/one_prefill_batch.cpp tests/queue_batch_tests.cpp
+BENCH_SOURCES := src/no_batch.cpp src/queue_batch.cpp \
+	src/one_prefill_batch.cpp bench/benchmark.cpp
 HEADERS := include/types.hpp include/results.hpp include/no_batch.hpp \
-	include/queue_batch.hpp include/block.hpp
+	include/queue_batch.hpp include/one_prefill_batch.hpp include/block.hpp
 
 .PHONY: all test benchmark clean
 

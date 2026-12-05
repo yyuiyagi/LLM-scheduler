@@ -1,4 +1,5 @@
 #include "include/no_batch.hpp"
+#include "include/one_prefill_batch.hpp"
 #include "include/queue_batch.hpp"
 
 #include <algorithm>
@@ -18,16 +19,67 @@
 
 namespace {
 
-constexpr std::uint32_t kRequestCount = 2000;
-constexpr std::uint32_t kSeed = 20261130;
-constexpr std::uint32_t kPromptCap = 4096;
-constexpr std::uint32_t kOutputCap = 1024;
 constexpr double kMillisecondsPerSecond = 1000.0;
-constexpr std::array<double, 6> kArrivalRates {
-    0.25, 0.5, 1.0, 2.0, 4.0, 8.0,
+
+struct WorkloadProfile {
+    std::string Name;
+    std::uint32_t RequestCount;
+    std::uint32_t Seed;
+    double PromptMedian;
+    double PromptSigma;
+    std::uint32_t PromptMin;
+    std::uint32_t PromptMax;
+    double OutputMedian;
+    double OutputSigma;
+    std::uint32_t OutputMin;
+    std::uint32_t OutputMax;
+    double PrefixCacheHitRate;
+    std::vector<double> ArrivalRates;
+};
+
+const WorkloadProfile kChatWorkload {
+    "chat", 2000, 20261130,
+    512.0, 0.85, 1, 4096,
+    96.0, 1.35, 1, 1024, 0.0,
+    {0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 10.0, 12.0, 16.0},
+};
+
+const WorkloadProfile kChatCached70Workload {
+    "chat_cached_70", 2000, 20261130,
+    512.0, 0.85, 1, 4096,
+    96.0, 1.35, 1, 1024, 0.70,
+    {0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 10.0, 12.0, 16.0},
+};
+
+const WorkloadProfile kChatCached80Workload {
+    "chat_cached_80", 2000, 20261130,
+    512.0, 0.85, 1, 4096,
+    96.0, 1.35, 1, 1024, 0.80,
+    {0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 10.0, 12.0, 16.0},
+};
+
+const WorkloadProfile kLongContextWorkload {
+    "long_context", 500, 20261203,
+    8192.0, 0.80, 2048, 65536,
+    512.0, 0.90, 128, 4096, 0.0,
+    {0.25, 0.5, 1.0, 2.0, 4.0},
+};
+
+const WorkloadProfile kLongContextCachedWorkload {
+    "long_context_cached", 500, 20261203,
+    8192.0, 0.80, 2048, 65536,
+    512.0, 0.90, 128, 4096, 0.80,
+    {0.25, 0.5, 1.0, 2.0, 4.0},
+};
+
+const std::array<WorkloadProfile, 5> kWorkloads {
+    kChatWorkload, kChatCached70Workload, kChatCached80Workload,
+    kLongContextWorkload, kLongContextCachedWorkload,
 };
 
 struct BenchmarkSummary {
+    std::string Workload;
+    std::uint32_t Requests {0};
     double ArrivalRate {0};
     std::uint64_t Tokens {0};
     double ArrivalSpan {0};
@@ -35,36 +87,48 @@ struct BenchmarkSummary {
     double PromptP99 {0};
     double OutputP50 {0};
     double OutputP99 {0};
+    double CacheHitRate {0}; // configured target, before block alignment
+    double RealizedCacheHitRate {0};
     Result NoBatch;
     Result QueueBatch;
+    Result OnePrefill;
 };
 
 Request makeRequest(std::uint64_t id, double arrival, std::uint32_t prompt,
-    std::uint32_t maxToken) {
-    return {id, prompt, maxToken, 0, 0, arrival, 0.0, 0.0,
-        ReqStat::Waiting, {}};
+    std::uint32_t maxToken, std::uint32_t cachedPrefixTokens = 0) {
+    return {id, prompt, maxToken, 0, 0, cachedPrefixTokens, arrival,
+        0.0, 0.0, 0.0, ReqStat::Waiting, {}};
 }
 
-std::vector<Request> generateWorkload(double arrivalRate) {
-    std::mt19937 generator(kSeed);
+std::vector<Request> generateWorkload(const WorkloadProfile &profile,
+    double arrivalRate) {
+    std::mt19937 generator(profile.Seed);
     std::exponential_distribution<double> interArrival(arrivalRate);
     std::lognormal_distribution<double> promptDistribution(
-        std::log(512.0), 0.85);
+        std::log(profile.PromptMedian), profile.PromptSigma);
     std::lognormal_distribution<double> outputDistribution(
-        std::log(96.0), 1.35);
+        std::log(profile.OutputMedian), profile.OutputSigma);
 
     std::vector<Request> requests;
-    requests.reserve(kRequestCount);
+    requests.reserve(profile.RequestCount);
     double arrival = 0.0;
-    for(std::uint32_t i = 0; i < kRequestCount; ++i) {
+    for(std::uint32_t i = 0; i < profile.RequestCount; ++i) {
         arrival += interArrival(generator) * kMillisecondsPerSecond;
         const auto prompt = static_cast<std::uint32_t>(std::clamp(
-            std::llround(promptDistribution(generator)), 1LL,
-            static_cast<long long>(kPromptCap)));
+            std::llround(promptDistribution(generator)),
+            static_cast<long long>(profile.PromptMin),
+            static_cast<long long>(profile.PromptMax)));
         const auto maxToken = static_cast<std::uint32_t>(std::clamp(
-            std::llround(outputDistribution(generator)), 1LL,
-            static_cast<long long>(kOutputCap)));
-        requests.push_back(makeRequest(i + 1, arrival, prompt, maxToken));
+            std::llround(outputDistribution(generator)),
+            static_cast<long long>(profile.OutputMin),
+            static_cast<long long>(profile.OutputMax)));
+        const std::uint64_t cachedTarget =
+            static_cast<std::uint64_t>(
+                static_cast<double>(prompt) * profile.PrefixCacheHitRate);
+        const auto cachedPrefixTokens = static_cast<std::uint32_t>(
+            cachedTarget / CFG.KvBlockSize * CFG.KvBlockSize);
+        requests.push_back(makeRequest(i + 1, arrival, prompt, maxToken,
+            cachedPrefixTokens));
     }
     return requests;
 }
@@ -81,18 +145,20 @@ void writeWorkload(const std::filesystem::path &path,
     if(!output) {
         throw std::runtime_error("cannot create " + path.string());
     }
-    output << "id,arrival_ms,prompt_len,max_token\n";
+    output << "id,arrival_ms,prompt_len,max_token,cached_prefix_tokens\n";
     output << std::setprecision(17);
     for(const Request &request : requests) {
         output << request.id << ',' << request.Arrival << ','
-               << request.PromptLen << ',' << request.MaxToken << '\n';
+               << request.PromptLen << ',' << request.MaxToken << ','
+               << request.CachedPrefixTokens << '\n';
     }
 }
 
 template <typename Scheduler>
 Result runBenchmark(Scheduler &scheduler,
-    const std::vector<Request> &requests, const Config &cfg) {
-    std::vector<Request> scheduled = requests;
+    const std::vector<Request> &requests, const Config &cfg,
+    std::vector<Request> &scheduled) {
+    scheduled = requests;
     return scheduler.run(scheduled, cfg);
 }
 
@@ -101,27 +167,52 @@ void validateResult(const std::string &name, const Result &result,
     std::uint64_t expectedTokens = 0;
     std::uint64_t expectedDecodeTokens = 0;
     std::uint64_t expectedPrefillTokens = 0;
+    std::uint64_t expectedCompleted = 0;
+    std::uint64_t expectedRejected = 0;
+    std::uint64_t expectedItlSamples = 0;
     double expectedPrefillTime = 0;
     for(const Request &request : requests) {
+        if(request.CachedPrefixTokens > request.PromptLen) {
+            throw std::runtime_error(name + " cached prefix exceeds prompt");
+        }
+        if(request.Stat == ReqStat::Rejected) {
+            ++expectedRejected;
+            continue;
+        }
+        if(request.Stat != ReqStat::Finished) {
+            throw std::runtime_error(name + " left a request unfinished");
+        }
+        ++expectedCompleted;
         expectedTokens += request.MaxToken;
         if(request.MaxToken > 0) {
-            expectedPrefillTokens += request.PromptLen;
-            expectedPrefillTime += request.PromptLen * cfg.PrefillTime;
+            const std::uint32_t uncachedTokens =
+                request.PromptLen - request.CachedPrefixTokens;
+            expectedPrefillTokens += uncachedTokens;
+            expectedPrefillTime += uncachedTokens * cfg.PrefillTime;
         }
         if(request.MaxToken > 1) {
             expectedDecodeTokens += request.MaxToken - 1;
+            ++expectedItlSamples;
         }
     }
 
-    if(result.completed != requests.size()) {
-        throw std::runtime_error(name + " did not complete all requests");
+    if(result.completed != expectedCompleted ||
+        result.rejected != expectedRejected ||
+        expectedCompleted + expectedRejected != requests.size()) {
+        throw std::runtime_error(name + " has inconsistent request outcomes");
     }
     if(result.tokens != expectedTokens) {
         throw std::runtime_error(name + " produced an unexpected token count");
     }
-    if(result.benchmark.TTFT.Samples != requests.size() ||
-        result.benchmark.Latency.Samples != requests.size()) {
+    if(result.benchmark.TTFT.Samples != expectedCompleted ||
+        result.benchmark.Latency.Samples != expectedCompleted) {
         throw std::runtime_error(name + " produced incomplete benchmark data");
+    }
+    if(result.benchmark.ITL.Samples != expectedItlSamples) {
+        throw std::runtime_error(name + " produced incomplete ITL data");
+    }
+    if(result.benchmark.DecodeWait.Samples != expectedItlSamples) {
+        throw std::runtime_error(name + " produced incomplete decode-wait data");
     }
 
     std::uint64_t decodedTokens = 0;
@@ -129,6 +220,7 @@ void validateResult(const std::string &name, const Result &result,
     double computedKvLoadTime = 0;
     double computedKvComputeTime = 0;
     std::uint64_t peakResidentKvBlocks = 0;
+    std::uint64_t peakReservedKvBlocks = 0;
     for(const StepRes &step : result.Steps) {
         if(step.Times < 0) {
             throw std::runtime_error(name + " recorded negative step time");
@@ -139,13 +231,16 @@ void validateResult(const std::string &name, const Result &result,
             throw std::runtime_error(name + " recorded invalid cost breakdown");
         }
         if(cfg.KvBlockCapacity > 0 &&
-            step.ResidentKvBlocks > cfg.KvBlockCapacity) {
+            (step.ResidentKvBlocks > cfg.KvBlockCapacity ||
+             step.ReservedKvBlocks > cfg.KvBlockCapacity)) {
             throw std::runtime_error(name + " exceeded KV block capacity");
         }
         computedKvLoadTime += step.KvLoadTime;
         computedKvComputeTime += step.KvComputeTime;
         peakResidentKvBlocks =
             std::max(peakResidentKvBlocks, step.ResidentKvBlocks);
+        peakReservedKvBlocks =
+            std::max(peakReservedKvBlocks, step.ReservedKvBlocks);
         prefillTokens += step.PrefillTokens;
         if(step.Slots == 0 ||
             step.Slots > static_cast<std::uint32_t>(cfg.MaxBatch) ||
@@ -178,7 +273,8 @@ void validateResult(const std::string &name, const Result &result,
             1e-9 * std::max(1.0, computedKvLoadTime) ||
         std::abs(result.benchmark.KvComputeTime - computedKvComputeTime) >
             1e-9 * std::max(1.0, computedKvComputeTime) ||
-        result.benchmark.PeakResidentKvBlocks != peakResidentKvBlocks) {
+        result.benchmark.PeakResidentKvBlocks != peakResidentKvBlocks ||
+        result.benchmark.PeakReservedKvBlocks != peakReservedKvBlocks) {
         throw std::runtime_error(name + " KV benchmark accounting is inconsistent");
     }
 }
@@ -215,9 +311,16 @@ void printMetrics(const std::string &name, const Result &result) {
               << " wall=" << std::setw(12)
               << result.WallTime / kMillisecondsPerSecond
               << "s throughput=" << std::setw(9) << stats.Throughput
+              << "req/s goodput=" << std::setw(9) << stats.Goodput
               << "req/s SLA=" << std::setw(8) << stats.SlaPercent
+              << " TTFT_pass=" << stats.TTFTPercent
+              << " ITL_pass=" << stats.ITLPercent
               << " TTFT p50/p95/p99=" << stats.TTFT.P50 << '/'
               << stats.TTFT.P95 << '/' << stats.TTFT.P99
+              << "ms ITL p50/p95/p99=" << stats.ITL.P50 << '/'
+              << stats.ITL.P95 << '/' << stats.ITL.P99
+              << "ms decode_wait p50/p95/p99=" << stats.DecodeWait.P50 << '/'
+              << stats.DecodeWait.P95 << '/' << stats.DecodeWait.P99
               << "ms latency p50/p95/p99=" << stats.Latency.P50 << '/'
               << stats.Latency.P95 << '/' << stats.Latency.P99 << "ms\n";
     std::cout << std::left << std::setw(12) << ""
@@ -232,8 +335,11 @@ void printMetrics(const std::string &name, const Result &result) {
               << " blocks"
               << " kv_peak=" << stats.PeakResidentKvBlocks << '/'
               << stats.KvBlockCapacity << " blocks"
+              << " kv_reserved_peak=" << stats.PeakReservedKvBlocks << '/'
+              << stats.KvBlockCapacity << " blocks"
               << " prefill_chunks=" << stats.PrefillChunks
               << " preemptions=" << result.preemptions
+              << " rejected=" << result.rejected
               << " decode_rounds=" << decodeStepCount(result)
               << " mean_batch=" << meanActiveBatch(result)
               << " max_batch=" << maxActiveTokens(result)
@@ -246,19 +352,32 @@ void writeSweepCsv(const std::filesystem::path &path,
     if(!output) {
         throw std::runtime_error("cannot create " + path.string());
     }
-    output << "arrival_rate_req_s,requests,arrival_span_ms,total_tokens,"
+    output << "workload,prefix_cache_hit_rate,"
+              "realized_prefix_cache_hit_rate,arrival_rate_req_s,"
+              "requests,arrival_span_ms,total_tokens,"
               "prompt_p50,prompt_p99,output_p50,output_p99,"
               "no_batch_wall_ms,queue_batch_wall_ms,speedup,"
               "no_batch_throughput_req_s,queue_batch_throughput_req_s,"
+              "no_batch_goodput_req_s,queue_batch_goodput_req_s,"
               "no_batch_ttft_mean_ms,no_batch_ttft_p50_ms,"
               "no_batch_ttft_p95_ms,no_batch_ttft_p99_ms,"
               "queue_batch_ttft_mean_ms,queue_batch_ttft_p50_ms,"
               "queue_batch_ttft_p95_ms,queue_batch_ttft_p99_ms,"
+              "no_batch_itl_mean_ms,no_batch_itl_p50_ms,"
+              "no_batch_itl_p95_ms,no_batch_itl_p99_ms,"
+              "queue_batch_itl_mean_ms,queue_batch_itl_p50_ms,"
+              "queue_batch_itl_p95_ms,queue_batch_itl_p99_ms,"
+              "queue_batch_decode_wait_mean_ms,"
+              "queue_batch_decode_wait_p50_ms,"
+              "queue_batch_decode_wait_p95_ms,"
+              "queue_batch_decode_wait_p99_ms,"
               "no_batch_latency_mean_ms,no_batch_latency_p50_ms,"
               "no_batch_latency_p95_ms,no_batch_latency_p99_ms,"
               "queue_batch_latency_mean_ms,queue_batch_latency_p50_ms,"
               "queue_batch_latency_p95_ms,queue_batch_latency_p99_ms,"
               "no_batch_sla_percent,queue_batch_sla_percent,"
+              "no_batch_ttft_pass_percent,queue_batch_ttft_pass_percent,"
+              "no_batch_itl_pass_percent,queue_batch_itl_pass_percent,"
               "no_batch_prefill_ms,queue_batch_prefill_ms,"
               "no_batch_decode_ms,queue_batch_decode_ms,"
               "no_batch_prefill_percent,queue_batch_prefill_percent,"
@@ -273,16 +392,53 @@ void writeSweepCsv(const std::filesystem::path &path,
               "no_batch_peak_kv_blocks_per_step,"
               "queue_batch_peak_kv_blocks_per_step,"
               "no_batch_peak_kv_blocks,queue_batch_peak_kv_blocks,"
+              "no_batch_peak_reserved_kv_blocks,"
+              "queue_batch_peak_reserved_kv_blocks,"
               "kv_block_size,kv_block_capacity,"
-              "max_prefill_tokens_per_step,"
+              "max_prefill_tokens_per_step,max_waiting_requests,"
+              "ttft_safety_margin_ms,"
+              "prefill_length_penalty_ms_per_token,"
               "no_batch_prefill_chunks,queue_batch_prefill_chunks,"
               "no_batch_preemptions,queue_batch_preemptions,"
-              "no_batch_rejected,queue_batch_rejected\n";
+              "no_batch_rejected,queue_batch_rejected,"
+              "one_prefill_wall_ms,one_prefill_speedup_vs_queue,"
+              "one_prefill_throughput_req_s,"
+              "one_prefill_goodput_req_s,"
+              "one_prefill_ttft_mean_ms,one_prefill_ttft_p50_ms,"
+              "one_prefill_ttft_p95_ms,one_prefill_ttft_p99_ms,"
+              "one_prefill_itl_mean_ms,one_prefill_itl_p50_ms,"
+              "one_prefill_itl_p95_ms,one_prefill_itl_p99_ms,"
+              "one_prefill_decode_wait_mean_ms,"
+              "one_prefill_decode_wait_p50_ms,"
+              "one_prefill_decode_wait_p95_ms,"
+              "one_prefill_decode_wait_p99_ms,"
+              "one_prefill_latency_mean_ms,"
+              "one_prefill_latency_p50_ms,"
+              "one_prefill_latency_p95_ms,"
+              "one_prefill_latency_p99_ms,"
+              "one_prefill_sla_percent,"
+              "one_prefill_ttft_pass_percent,"
+              "one_prefill_itl_pass_percent,"
+              "one_prefill_prefill_ms,one_prefill_decode_ms,"
+              "one_prefill_prefill_percent,"
+              "one_prefill_prefill_wall_percent,"
+              "one_prefill_decode_rounds,"
+              "one_prefill_mean_batch,one_prefill_max_batch,"
+              "one_prefill_kv_load_ms,one_prefill_kv_compute_ms,"
+              "one_prefill_kv_time_percent,"
+              "one_prefill_peak_kv_blocks_per_step,"
+              "one_prefill_peak_kv_blocks,"
+              "one_prefill_peak_reserved_kv_blocks,"
+              "one_prefill_prefill_chunks,"
+              "one_prefill_preemptions,one_prefill_rejected\n";
     output << std::fixed << std::setprecision(3);
     for(const BenchmarkSummary &summary : summaries) {
         const Result &noBatch = summary.NoBatch;
         const Result &queueBatch = summary.QueueBatch;
-        output << summary.ArrivalRate << ',' << kRequestCount << ','
+        const Result &onePrefill = summary.OnePrefill;
+        output << summary.Workload << ',' << summary.CacheHitRate << ','
+               << summary.RealizedCacheHitRate << ','
+               << summary.ArrivalRate << ',' << summary.Requests << ','
                << summary.ArrivalSpan << ',' << summary.Tokens << ','
                << summary.PromptP50 << ',' << summary.PromptP99 << ','
                << summary.OutputP50 << ',' << summary.OutputP99 << ','
@@ -290,6 +446,8 @@ void writeSweepCsv(const std::filesystem::path &path,
                << noBatch.WallTime / queueBatch.WallTime << ','
                << noBatch.benchmark.Throughput << ','
                << queueBatch.benchmark.Throughput << ','
+               << noBatch.benchmark.Goodput << ','
+               << queueBatch.benchmark.Goodput << ','
                << noBatch.benchmark.TTFT.Mean << ','
                << noBatch.benchmark.TTFT.P50 << ','
                << noBatch.benchmark.TTFT.P95 << ','
@@ -298,6 +456,18 @@ void writeSweepCsv(const std::filesystem::path &path,
                << queueBatch.benchmark.TTFT.P50 << ','
                << queueBatch.benchmark.TTFT.P95 << ','
                << queueBatch.benchmark.TTFT.P99 << ','
+               << noBatch.benchmark.ITL.Mean << ','
+               << noBatch.benchmark.ITL.P50 << ','
+               << noBatch.benchmark.ITL.P95 << ','
+               << noBatch.benchmark.ITL.P99 << ','
+               << queueBatch.benchmark.ITL.Mean << ','
+               << queueBatch.benchmark.ITL.P50 << ','
+               << queueBatch.benchmark.ITL.P95 << ','
+               << queueBatch.benchmark.ITL.P99 << ','
+               << queueBatch.benchmark.DecodeWait.Mean << ','
+               << queueBatch.benchmark.DecodeWait.P50 << ','
+               << queueBatch.benchmark.DecodeWait.P95 << ','
+               << queueBatch.benchmark.DecodeWait.P99 << ','
                << noBatch.benchmark.Latency.Mean << ','
                << noBatch.benchmark.Latency.P50 << ','
                << noBatch.benchmark.Latency.P95 << ','
@@ -308,6 +478,10 @@ void writeSweepCsv(const std::filesystem::path &path,
                << queueBatch.benchmark.Latency.P99 << ','
                << noBatch.benchmark.SlaPercent << ','
                << queueBatch.benchmark.SlaPercent << ','
+               << noBatch.benchmark.TTFTPercent << ','
+               << queueBatch.benchmark.TTFTPercent << ','
+               << noBatch.benchmark.ITLPercent << ','
+               << queueBatch.benchmark.ITLPercent << ','
                << noBatch.benchmark.PrefillTime << ','
                << queueBatch.benchmark.PrefillTime << ','
                << noBatch.benchmark.DecodeTime << ','
@@ -332,15 +506,59 @@ void writeSweepCsv(const std::filesystem::path &path,
                << queueBatch.benchmark.PeakDecodeKvBlocksPerStep << ','
                << noBatch.benchmark.PeakResidentKvBlocks << ','
                << queueBatch.benchmark.PeakResidentKvBlocks << ','
+               << noBatch.benchmark.PeakReservedKvBlocks << ','
+               << queueBatch.benchmark.PeakReservedKvBlocks << ','
                << queueBatch.benchmark.KvBlockSize << ','
                << queueBatch.benchmark.KvBlockCapacity << ','
                << cfg.MaxPrefillTokensPerStep << ','
+               << cfg.MaxWaitingRequests << ','
+               << cfg.TTFTSafetyMargin << ','
+               << cfg.PrefillLengthPenalty << ','
                << noBatch.benchmark.PrefillChunks << ','
                << queueBatch.benchmark.PrefillChunks << ','
                << noBatch.preemptions << ','
                << queueBatch.preemptions << ','
                << noBatch.rejected << ','
-               << queueBatch.rejected << '\n';
+               << queueBatch.rejected << ','
+               << onePrefill.WallTime << ','
+               << queueBatch.WallTime / onePrefill.WallTime << ','
+               << onePrefill.benchmark.Throughput << ','
+               << onePrefill.benchmark.Goodput << ','
+               << onePrefill.benchmark.TTFT.Mean << ','
+               << onePrefill.benchmark.TTFT.P50 << ','
+               << onePrefill.benchmark.TTFT.P95 << ','
+               << onePrefill.benchmark.TTFT.P99 << ','
+               << onePrefill.benchmark.ITL.Mean << ','
+               << onePrefill.benchmark.ITL.P50 << ','
+               << onePrefill.benchmark.ITL.P95 << ','
+               << onePrefill.benchmark.ITL.P99 << ','
+               << onePrefill.benchmark.DecodeWait.Mean << ','
+               << onePrefill.benchmark.DecodeWait.P50 << ','
+               << onePrefill.benchmark.DecodeWait.P95 << ','
+               << onePrefill.benchmark.DecodeWait.P99 << ','
+               << onePrefill.benchmark.Latency.Mean << ','
+               << onePrefill.benchmark.Latency.P50 << ','
+               << onePrefill.benchmark.Latency.P95 << ','
+               << onePrefill.benchmark.Latency.P99 << ','
+               << onePrefill.benchmark.SlaPercent << ','
+               << onePrefill.benchmark.TTFTPercent << ','
+               << onePrefill.benchmark.ITLPercent << ','
+               << onePrefill.benchmark.PrefillTime << ','
+               << onePrefill.benchmark.DecodeTime << ','
+               << onePrefill.benchmark.PrefillPercent << ','
+               << onePrefill.benchmark.PrefillWallPercent << ','
+               << decodeStepCount(onePrefill) << ','
+               << meanActiveBatch(onePrefill) << ','
+               << maxActiveTokens(onePrefill) << ','
+               << onePrefill.benchmark.KvLoadTime << ','
+               << onePrefill.benchmark.KvComputeTime << ','
+               << onePrefill.benchmark.KvTimePercent << ','
+               << onePrefill.benchmark.PeakDecodeKvBlocksPerStep << ','
+               << onePrefill.benchmark.PeakResidentKvBlocks << ','
+               << onePrefill.benchmark.PeakReservedKvBlocks << ','
+               << onePrefill.benchmark.PrefillChunks << ','
+               << onePrefill.preemptions << ','
+               << onePrefill.rejected << '\n';
     }
 }
 
@@ -357,44 +575,46 @@ void writeSweepSvg(const std::filesystem::path &path,
     constexpr double top = 90.0;
     constexpr double bottom = 540.0;
 
-    double maxWallSeconds = 1.0;
+    double maxGoodput = 1.0;
     for(const BenchmarkSummary &summary : summaries) {
-        maxWallSeconds = std::max({
-            maxWallSeconds,
-            summary.NoBatch.WallTime / kMillisecondsPerSecond,
-            summary.QueueBatch.WallTime / kMillisecondsPerSecond,
+        maxGoodput = std::max({
+            maxGoodput,
+            summary.NoBatch.benchmark.Goodput,
+            summary.QueueBatch.benchmark.Goodput,
+            summary.OnePrefill.benchmark.Goodput,
         });
     }
-    maxWallSeconds =
-        std::ceil(maxWallSeconds / 1000.0) * 1000.0;
+    maxGoodput = std::ceil(maxGoodput);
 
     std::ofstream output(path);
     if(!output) {
         throw std::runtime_error("cannot create " + path.string());
     }
+    const BenchmarkSummary &first = summaries.front();
     output << "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"1100\" "
               "height=\"650\" viewBox=\"0 0 1100 650\">\n";
     output << "<rect width=\"1100\" height=\"650\" fill=\"#f8fafc\"/>\n";
     output << "<text x=\"550\" y=\"38\" text-anchor=\"middle\" "
               "font-family=\"sans-serif\" font-size=\"24\" "
               "font-weight=\"700\" fill=\"#0f172a\">"
-              "KV cache + chunked prefill: completion wall time</text>\n";
+              "KV cache + chunked prefill: SLA goodput</text>\n";
     output << "<text x=\"550\" y=\"64\" text-anchor=\"middle\" "
               "font-family=\"sans-serif\" font-size=\"14\" fill=\"#475569\">"
-              "Poisson + long-tail, 2,000 requests, seed 20261130"
-              "</text>\n";
+           << first.Workload << ", " << first.Requests << " requests, "
+           << "cache_hit=" << first.CacheHitRate
+           << "</text>\n";
 
     for(int i = 0; i <= 5; ++i) {
         const double fraction = static_cast<double>(i) / 5.0;
         const double y = bottom - fraction * (bottom - top);
-        const double value = fraction * maxWallSeconds;
+        const double value = fraction * maxGoodput;
         output << "<line x1=\"" << left << "\" y1=\"" << y
                << "\" x2=\"" << right << "\" y2=\"" << y
                << "\" stroke=\"#cbd5e1\" stroke-width=\"1\"/>\n";
         output << "<text x=\"" << (left - 14.0) << "\" y=\"" << (y + 5.0)
                << "\" text-anchor=\"end\" font-family=\"sans-serif\" "
                   "font-size=\"13\" fill=\"#475569\">"
-               << svgNumber(value, 0) << "</text>\n";
+               << svgNumber(value, 2) << "</text>\n";
     }
     output << "<line x1=\"" << left << "\" y1=\"" << bottom
            << "\" x2=\"" << right << "\" y2=\"" << bottom
@@ -418,16 +638,14 @@ void writeSweepSvg(const std::filesystem::path &path,
                << summaries[i].ArrivalRate << "</text>\n";
     }
 
-    const auto yForWall = [&](double wallMilliseconds) {
-        return bottom -
-            (wallMilliseconds / kMillisecondsPerSecond) /
-                maxWallSeconds * (bottom - top);
+    const auto yForGoodput = [&](double goodput) {
+        return bottom - goodput / maxGoodput * (bottom - top);
     };
     const auto writeSeries = [&](const std::string &color, auto member) {
         std::ostringstream points;
         for(std::size_t i = 0; i < summaries.size(); ++i) {
-            const double y = yForWall(
-                (summaries[i].*member).WallTime);
+            const double y =
+                yForGoodput((summaries[i].*member).benchmark.Goodput);
             if(i != 0) points << ' ';
             points << xPositions[i] << ',' << y;
         }
@@ -436,8 +654,8 @@ void writeSweepSvg(const std::filesystem::path &path,
                << "\" stroke-width=\"4\" stroke-linejoin=\"round\" "
                   "stroke-linecap=\"round\"/>\n";
         for(std::size_t i = 0; i < summaries.size(); ++i) {
-            const double y = yForWall(
-                (summaries[i].*member).WallTime);
+            const double y =
+                yForGoodput((summaries[i].*member).benchmark.Goodput);
             output << "<circle cx=\"" << xPositions[i] << "\" cy=\""
                    << y << "\" r=\"6\" fill=\"#f8fafc\" stroke=\""
                    << color << "\" stroke-width=\"3\"/>\n";
@@ -446,21 +664,27 @@ void writeSweepSvg(const std::filesystem::path &path,
 
     writeSeries("#2563eb", &BenchmarkSummary::NoBatch);
     writeSeries("#dc2626", &BenchmarkSummary::QueueBatch);
+    writeSeries("#16a34a", &BenchmarkSummary::OnePrefill);
 
-    output << "<line x1=\"700\" y1=\"82\" x2=\"738\" y2=\"82\" "
+    output << "<line x1=\"610\" y1=\"82\" x2=\"648\" y2=\"82\" "
               "stroke=\"#2563eb\" stroke-width=\"4\"/>\n";
-    output << "<text x=\"748\" y=\"87\" font-family=\"sans-serif\" "
+    output << "<text x=\"658\" y=\"87\" font-family=\"sans-serif\" "
               "font-size=\"14\" fill=\"#0f172a\">No-batch</text>\n";
-    output << "<line x1=\"850\" y1=\"82\" x2=\"888\" y2=\"82\" "
+    output << "<line x1=\"755\" y1=\"82\" x2=\"793\" y2=\"82\" "
               "stroke=\"#dc2626\" stroke-width=\"4\"/>\n";
-    output << "<text x=\"898\" y=\"87\" font-family=\"sans-serif\" "
+    output << "<text x=\"803\" y=\"87\" font-family=\"sans-serif\" "
               "font-size=\"14\" fill=\"#0f172a\">Queue-batch</text>\n";
+    output << "<line x1=\"910\" y1=\"82\" x2=\"948\" y2=\"82\" "
+              "stroke=\"#16a34a\" stroke-width=\"4\"/>\n";
+    output << "<text x=\"958\" y=\"87\" font-family=\"sans-serif\" "
+              "font-size=\"14\" fill=\"#0f172a\">One-prefill</text>\n";
     output << "<text x=\"570\" y=\"625\" text-anchor=\"middle\" "
               "font-family=\"sans-serif\" font-size=\"15\" fill=\"#334155\">"
               "Poisson arrival rate lambda (requests/second)</text>\n";
     output << "<text x=\"24\" y=\"315\" text-anchor=\"middle\" "
               "font-family=\"sans-serif\" font-size=\"15\" fill=\"#334155\" "
-              "transform=\"rotate(-90 24 315)\">wall time (seconds)</text>\n";
+              "transform=\"rotate(-90 24 315)\">"
+              "SLA goodput (requests/second)</text>\n";
     output << "</svg>\n";
 }
 
@@ -472,11 +696,15 @@ int main(int argc, char **argv) {
             argc > 1 ? argv[1] : "build/benchmark";
         std::filesystem::create_directories(dataDirectory);
 
-        const Config cfg = CFG;
+        Config cfg = CFG;
+        if(argc > 2) {
+            cfg.MaxWaitingRequests =
+                static_cast<std::uint32_t>(std::stoul(argv[2]));
+        }
         std::vector<BenchmarkSummary> summaries;
-        summaries.reserve(kArrivalRates.size());
         Nobatch noBatch;
         QueueBatch queueBatch;
+        OnePrefill onePrefill;
 
         std::cout << std::fixed << std::setprecision(3);
         std::cout << "config: max_batch=" << cfg.MaxBatch
@@ -486,64 +714,111 @@ int main(int argc, char **argv) {
                   << " tokens, kv_capacity=" << cfg.KvBlockCapacity
                   << " blocks, max_prefill_tokens_per_step="
                   << cfg.MaxPrefillTokensPerStep
+                  << ", max_waiting_requests=" << cfg.MaxWaitingRequests
+                  << ", ttft_safety_margin=" << cfg.TTFTSafetyMargin
+                  << "ms, prefill_length_penalty="
+                  << cfg.PrefillLengthPenalty << "ms/token"
                   << ", kv_load=" << cfg.KvLoadTime << "ms/block"
                   << ", kv_compute=" << cfg.KvComputeTime << "ms/block"
                   << ", ttft_sla=" << cfg.TTFT << "ms"
                   << ", itl_sla=" << cfg.ITL << "ms\n";
 
-        for(const double arrivalRate : kArrivalRates) {
-            const std::vector<Request> requests =
-                generateWorkload(arrivalRate);
-            const std::string workloadName =
-                "poisson_long_tail_lambda_" + formatRate(arrivalRate) +
-                ".csv";
-            writeWorkload(dataDirectory / workloadName, requests);
+        for(const WorkloadProfile &profile : kWorkloads) {
+            std::vector<BenchmarkSummary> profileSummaries;
+            profileSummaries.reserve(profile.ArrivalRates.size());
 
-            BenchmarkSummary summary;
-            summary.ArrivalRate = arrivalRate;
-            summary.Tokens = std::accumulate(
-                requests.begin(), requests.end(), std::uint64_t {0},
-                [](std::uint64_t sum, const Request &request) {
-                    return sum + request.MaxToken;
-                });
-            summary.NoBatch = runBenchmark(noBatch, requests, cfg);
-            summary.QueueBatch = runBenchmark(queueBatch, requests, cfg);
-            validateResult("no_batch lambda=" + formatRate(arrivalRate),
-                summary.NoBatch, requests, cfg);
-            validateResult("queue_batch lambda=" + formatRate(arrivalRate),
-                summary.QueueBatch, requests, cfg);
+            std::cout << "\n=== workload=" << profile.Name
+                      << ", requests=" << profile.RequestCount << " ===\n";
+            for(const double arrivalRate : profile.ArrivalRates) {
+                const std::vector<Request> requests =
+                    generateWorkload(profile, arrivalRate);
+                const std::string workloadName =
+                    profile.Name + "_lambda_" + formatRate(arrivalRate) +
+                    ".csv";
+                writeWorkload(dataDirectory / workloadName, requests);
 
-            summary.ArrivalSpan =
-                summary.NoBatch.benchmark.ArrivalSpan;
-            summary.PromptP50 =
-                summary.NoBatch.benchmark.PromptTokens.P50;
-            summary.PromptP99 =
-                summary.NoBatch.benchmark.PromptTokens.P99;
-            summary.OutputP50 =
-                summary.NoBatch.benchmark.OutputTokens.P50;
-            summary.OutputP99 =
-                summary.NoBatch.benchmark.OutputTokens.P99;
-            summaries.push_back(std::move(summary));
+                BenchmarkSummary summary;
+                summary.Workload = profile.Name;
+                summary.Requests = profile.RequestCount;
+                summary.CacheHitRate = profile.PrefixCacheHitRate;
+                summary.ArrivalRate = arrivalRate;
+                std::uint64_t promptTokenSum = 0;
+                std::uint64_t cachedPrefixTokenSum = 0;
+                for(const Request &request : requests) {
+                    promptTokenSum += request.PromptLen;
+                    cachedPrefixTokenSum += request.CachedPrefixTokens;
+                }
+                if(promptTokenSum > 0) {
+                    summary.RealizedCacheHitRate =
+                        100.0 * static_cast<double>(cachedPrefixTokenSum) /
+                        static_cast<double>(promptTokenSum);
+                }
+                summary.Tokens = std::accumulate(
+                    requests.begin(), requests.end(), std::uint64_t {0},
+                    [](std::uint64_t sum, const Request &request) {
+                        return sum + request.MaxToken;
+                    });
+                std::vector<Request> noBatchRequests;
+                std::vector<Request> queueBatchRequests;
+                std::vector<Request> onePrefillRequests;
+                summary.NoBatch = runBenchmark(
+                    noBatch, requests, cfg, noBatchRequests);
+                summary.QueueBatch = runBenchmark(
+                    queueBatch, requests, cfg, queueBatchRequests);
+                summary.OnePrefill = runBenchmark(
+                    onePrefill, requests, cfg, onePrefillRequests);
+                validateResult(profile.Name + "/no_batch lambda=" +
+                        formatRate(arrivalRate),
+                    summary.NoBatch, noBatchRequests, cfg);
+                validateResult(profile.Name + "/queue_batch lambda=" +
+                        formatRate(arrivalRate),
+                    summary.QueueBatch, queueBatchRequests, cfg);
+                validateResult(profile.Name + "/one_prefill lambda=" +
+                        formatRate(arrivalRate),
+                    summary.OnePrefill, onePrefillRequests, cfg);
 
-            const BenchmarkSummary &current = summaries.back();
-            std::cout << "\n[lambda=" << current.ArrivalRate
-                      << " req/s] arrival_span=" << current.ArrivalSpan
-                      << "ms tokens=" << current.Tokens
-                      << " prompt_p50/p99=" << current.PromptP50 << '/'
-                      << current.PromptP99 << " output_p50/p99="
-                      << current.OutputP50 << '/' << current.OutputP99
-                      << '\n';
-            printMetrics("no_batch", current.NoBatch);
-            printMetrics("queue_batch", current.QueueBatch);
-            std::cout << " speedup="
-                      << current.NoBatch.WallTime /
-                            current.QueueBatch.WallTime
-                      << "x\n";
+                summary.ArrivalSpan =
+                    summary.NoBatch.benchmark.ArrivalSpan;
+                summary.PromptP50 =
+                    summary.NoBatch.benchmark.PromptTokens.P50;
+                summary.PromptP99 =
+                    summary.NoBatch.benchmark.PromptTokens.P99;
+                summary.OutputP50 =
+                    summary.NoBatch.benchmark.OutputTokens.P50;
+                summary.OutputP99 =
+                    summary.NoBatch.benchmark.OutputTokens.P99;
+                summaries.push_back(summary);
+                profileSummaries.push_back(std::move(summary));
+
+                const BenchmarkSummary &current = summaries.back();
+                std::cout << "\n[workload=" << current.Workload
+                          << ", lambda=" << current.ArrivalRate
+                          << " req/s, cache_hit=" << current.CacheHitRate
+                          << "] arrival_span=" << current.ArrivalSpan
+                          << "ms tokens=" << current.Tokens
+                          << " prompt_p50/p99=" << current.PromptP50 << '/'
+                          << current.PromptP99 << " output_p50/p99="
+                          << current.OutputP50 << '/' << current.OutputP99
+                          << '\n';
+                printMetrics("no_batch", current.NoBatch);
+                printMetrics("queue_batch", current.QueueBatch);
+                printMetrics("one_prefill", current.OnePrefill);
+                std::cout << " speedup="
+                          << current.NoBatch.WallTime /
+                                current.QueueBatch.WallTime
+                          << "x (queue), "
+                          << current.NoBatch.WallTime /
+                                current.OnePrefill.WallTime
+                          << "x (one_prefill)\n";
+            }
+
+            const std::string suffix = profile.Name == "chat" ?
+                "poisson_long_tail_sweep.svg" :
+                profile.Name + "_sweep.svg";
+            writeSweepSvg(dataDirectory / suffix, profileSummaries);
         }
 
         writeSweepCsv(dataDirectory / "sweep.csv", summaries, cfg);
-        writeSweepSvg(dataDirectory / "poisson_long_tail_sweep.svg",
-            summaries);
         std::cout << "\nWrote sweep results to "
                   << std::filesystem::absolute(dataDirectory) << '\n';
         return 0;

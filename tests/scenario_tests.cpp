@@ -30,7 +30,7 @@ bool near(double lhs, double rhs) {
 
 Request makeRequest(std::uint64_t id, double arrival, std::uint32_t prompt,
     std::uint32_t maxToken) {
-    return {id, prompt, maxToken, 0, 0, arrival, 0.0, 0.0,
+    return {id, prompt, maxToken, 0, 0, 0, arrival, 0.0, 0.0, 0.0,
         ReqStat::Waiting, {}};
 }
 
@@ -85,7 +85,8 @@ void checkCommonInvariants(const std::vector<Request> &requests,
             expectedDecodeTokens += request.MaxToken - 1;
         }
         if(request.MaxToken > 0) {
-            expectedPrefillTokens += request.PromptLen;
+            expectedPrefillTokens +=
+                request.PromptLen - request.CachedPrefixTokens;
         }
         if(i > 0) {
             require(requests[i - 1].Arrival <= request.Arrival,
@@ -97,6 +98,7 @@ void checkCommonInvariants(const std::vector<Request> &requests,
 
     std::uint64_t decodeTokens = 0;
     std::uint64_t prefillTokens = 0;
+    std::uint64_t peakReservedKvBlocks = 0;
     for(const StepRes &step : result.Steps) {
         require(step.Times + kEpsilon >= step.PrefillTime,
             "step time is smaller than prefill time");
@@ -107,6 +109,10 @@ void checkCommonInvariants(const std::vector<Request> &requests,
             "active decode count exceeds slots");
         require(step.PrefillTokens <= cfg.MaxPrefillTokensPerStep,
             "prefill chunk exceeds configured limit");
+        require(step.ReservedKvBlocks <= cfg.KvBlockCapacity,
+            "reserved KV blocks exceed capacity");
+        peakReservedKvBlocks = std::max(
+            peakReservedKvBlocks, step.ReservedKvBlocks);
         if(step.Active == 0) {
             require(step.PrefillTokens > 0,
                 "recorded an empty step");
@@ -118,10 +124,17 @@ void checkCommonInvariants(const std::vector<Request> &requests,
         "decoded token count is wrong");
     require(prefillTokens == expectedPrefillTokens,
         "prefilled token count is wrong");
+    require(result.benchmark.PeakReservedKvBlocks == peakReservedKvBlocks,
+        "peak reserved KV block accounting is wrong");
 
     const double lastFinish =
         requests.empty() ? 0.0 : requests.back().Finish;
     require(near(result.WallTime, lastFinish), "wall time is wrong");
+    if(result.WallTime > 0) {
+        require(near(result.benchmark.Goodput,
+                1000.0 * result.goodrequires / result.WallTime),
+            "goodput is wrong");
+    }
 }
 
 void testManualScenario(const std::filesystem::path &dataDirectory) {
@@ -162,7 +175,9 @@ void testManualScenario(const std::filesystem::path &dataDirectory) {
     const BenchmarkStats &benchmark = result.benchmark;
     require(benchmark.PromptTokens.Samples == 4 &&
         benchmark.OutputTokens.Samples == 4 &&
-        benchmark.TTFT.Samples == 4 && benchmark.Latency.Samples == 4,
+        benchmark.TTFT.Samples == 4 && benchmark.ITL.Samples == 3 &&
+        benchmark.DecodeWait.Samples == 3 &&
+        benchmark.Latency.Samples == 4,
         "manual benchmark sample count is wrong");
     require(near(benchmark.PromptTokens.P50, 1.0) &&
         near(benchmark.PromptTokens.P99, 3.0),
@@ -171,12 +186,18 @@ void testManualScenario(const std::filesystem::path &dataDirectory) {
         near(benchmark.OutputTokens.P99, 4.0),
         "manual output percentiles are wrong");
     require(near(benchmark.TTFT.P99, 0.6) &&
+        near(benchmark.ITL.P50, 2.0) &&
+        near(benchmark.ITL.P99, 2.0) &&
+        near(benchmark.DecodeWait.P99, 0.0) &&
         near(benchmark.Latency.P50, 2.6) &&
         near(benchmark.Latency.P99, 6.4),
         "manual latency percentiles are wrong");
     require(near(benchmark.ArrivalSpan, 3000.0) &&
         near(benchmark.Throughput, 4000.0 / 3002.6) &&
-        near(benchmark.SlaPercent, 100.0),
+        near(benchmark.Goodput, 4000.0 / 3002.6) &&
+        near(benchmark.SlaPercent, 100.0) &&
+        near(benchmark.TTFTPercent, 100.0) &&
+        near(benchmark.ITLPercent, 100.0),
         "manual aggregate benchmark is wrong");
     require(near(benchmark.PrefillTime, 1.4) &&
         near(benchmark.DecodeTime, 12.0) &&

@@ -37,6 +37,10 @@ Result QueueBatch::run(std::vector<Request> &reqs, Config Cfg){
                 continue;
             }
 
+            if(x.CachedPrefixTokens > x.PromptLen) {
+                x.Stat = ReqStat::Rejected;
+                continue;
+            }
             std::uint32_t stokens = x.PromptLen + x.MaxToken;
             if(BlockManager::CalcBlocks(stokens) > Cfg.KvBlockCapacity) {
                 x.Stat = ReqStat::Rejected;
@@ -50,6 +54,7 @@ Result QueueBatch::run(std::vector<Request> &reqs, Config Cfg){
 
         while(waiting.size() && decoding.size() < m) {
             Request* x = waiting.front();
+            x->DecodeStart = now;
             x->Stat = ReqStat::Decoding;
             decoding.push_back(x);
             waiting.pop();
@@ -61,6 +66,8 @@ Result QueueBatch::run(std::vector<Request> &reqs, Config Cfg){
                 BlockManager::CalcBlocks(x->PromptLen + x->MaxToken);
 
             if(need + SumBlocks <= Cfg.KvBlockCapacity) {
+                x->Prefilled = x->CachedPrefixTokens;
+                x->blocks.append(x->CachedPrefixTokens);
                 prefilling.push(x);
                 queueing.pop();
                 SumBlocks += need;
@@ -133,7 +140,7 @@ Result QueueBatch::run(std::vector<Request> &reqs, Config Cfg){
         now += T;
         for(auto it : Nowptr) *it = now;
         Steps.push_back({Active, Used, T, Sprefill, Skvblocks, BlockManager::sumblocks,
-            Sprefill * Cfg.PrefillTime, KvLoadTime, KvComputeTime});
+            Sprefill * Cfg.PrefillTime, KvLoadTime, KvComputeTime, SumBlocks});
     }
 
     return CalcResult(reqs, now, Steps, Cfg);

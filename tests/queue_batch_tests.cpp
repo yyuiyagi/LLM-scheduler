@@ -1,5 +1,6 @@
 #include "include/no_batch.hpp"
 #include "include/queue_batch.hpp"
+#include "include/one_prefill_batch.hpp"
 #include "include/block.hpp"
 
 #include <algorithm>
@@ -25,9 +26,9 @@ bool near(double lhs, double rhs) {
 }
 
 Request makeRequest(std::uint64_t id, double arrival, std::uint32_t prompt,
-    std::uint32_t maxToken) {
-    return {id, prompt, maxToken, 0, 0, arrival, 0.0, 0.0,
-        ReqStat::Waiting, {}};
+    std::uint32_t maxToken, std::uint32_t cachedPrefixTokens = 0) {
+    return {id, prompt, maxToken, 0, 0, cachedPrefixTokens, arrival,
+        0.0, 0.0, 0.0, ReqStat::Waiting, {}};
 }
 
 Config makeConfig(std::int32_t maxBatch, double baseTime, double prefillTime,
@@ -57,43 +58,74 @@ const Request &findById(const std::vector<Request> &requests,
     return *it;
 }
 
+std::uint32_t maxActiveBatch(const Result &result) {
+    std::uint32_t maximum = 0;
+    for(const StepRes &step : result.Steps) {
+        maximum = std::max(maximum, step.Active);
+    }
+    return maximum;
+}
+
 void checkCompletedWorkload(const std::vector<Request> &original,
     const std::vector<Request> &scheduled, const Result &result,
     const Config &cfg) {
-    require(result.completed == scheduled.size(),
-        "not all requests completed");
-
     std::uint64_t expectedTokens = 0;
     std::uint64_t expectedDecodeTokens = 0;
     std::uint64_t expectedPrefillTokens = 0;
+    std::uint64_t expectedCompleted = 0;
+    std::uint64_t expectedRejected = 0;
+    std::uint64_t expectedItlSamples = 0;
     double expectedPrefillTime = 0;
     double maxFinish = 0;
     for(const Request &before : original) {
         const Request &after = findById(scheduled, before.id);
         require(near(after.Arrival, before.Arrival),
             "scheduler modified request arrival");
+        if(after.Stat == ReqStat::Rejected) {
+            require(after.Generated == 0,
+                "rejected request generated tokens");
+            ++expectedRejected;
+            continue;
+        }
         require(after.Stat == ReqStat::Finished,
             "request did not finish");
+        ++expectedCompleted;
         require(after.Generated == after.MaxToken,
             "request generated token count is wrong");
+        require(after.CachedPrefixTokens <= after.PromptLen,
+            "cached prefix exceeds prompt length");
         require(after.FirstToken + kEpsilon >= after.Arrival,
-            "first token happened before arrival");
+            "first token happened before arrival for request " +
+                std::to_string(after.id) + ": arrival=" +
+                std::to_string(after.Arrival) + ", first=" +
+                std::to_string(after.FirstToken));
         require(after.Finish + kEpsilon >= after.FirstToken,
             "finish happened before first token");
         expectedTokens += after.MaxToken;
         if(after.MaxToken > 1) {
             expectedDecodeTokens += after.MaxToken - 1;
+            ++expectedItlSamples;
+            require(after.DecodeStart + kEpsilon >= after.FirstToken &&
+                after.Finish + kEpsilon >= after.DecodeStart,
+                "decode start timestamp is invalid");
         }
         if(after.MaxToken > 0) {
-            expectedPrefillTokens += after.PromptLen;
-            expectedPrefillTime += after.PromptLen * cfg.PrefillTime;
+            const std::uint32_t uncachedTokens =
+                after.PromptLen - after.CachedPrefixTokens;
+            expectedPrefillTokens += uncachedTokens;
+            expectedPrefillTime += uncachedTokens * cfg.PrefillTime;
         }
         maxFinish = std::max(maxFinish, after.Finish);
     }
+    require(result.completed == expectedCompleted &&
+        result.rejected == expectedRejected &&
+        expectedCompleted + expectedRejected == scheduled.size(),
+        "request outcome counts are wrong");
 
     std::uint64_t stepTokens = 0;
     std::uint64_t prefillTokens = 0;
     std::uint64_t peakResidentKvBlocks = 0;
+    std::uint64_t peakReservedKvBlocks = 0;
     for(const StepRes &step : result.Steps) {
         require(step.Times >= 0 && step.PrefillTime >= 0 &&
             step.KvLoadTime >= 0 && step.KvComputeTime >= 0,
@@ -112,8 +144,12 @@ void checkCompletedWorkload(const std::vector<Request> &original,
             "prefill chunk exceeds configured limit");
         require(step.ResidentKvBlocks <= cfg.KvBlockCapacity,
             "resident KV blocks exceed capacity");
+        require(step.ReservedKvBlocks <= cfg.KvBlockCapacity,
+            "reserved KV blocks exceed capacity");
         peakResidentKvBlocks = std::max(
             peakResidentKvBlocks, step.ResidentKvBlocks);
+        peakReservedKvBlocks = std::max(
+            peakReservedKvBlocks, step.ReservedKvBlocks);
         prefillTokens += step.PrefillTokens;
         if(step.Active == 0) {
             require(step.PrefillTokens > 0,
@@ -138,14 +174,28 @@ void checkCompletedWorkload(const std::vector<Request> &original,
         "benchmark busy time is wrong");
     require(result.benchmark.PeakResidentKvBlocks == peakResidentKvBlocks,
         "peak resident KV block accounting is wrong");
+    require(result.benchmark.PeakReservedKvBlocks == peakReservedKvBlocks,
+        "peak reserved KV block accounting is wrong");
+    if(result.WallTime > 0) {
+        require(near(result.benchmark.Goodput,
+                1000.0 * result.goodrequires / result.WallTime),
+            "goodput is wrong");
+    }
+    require(result.benchmark.TTFTPercent >= 0.0 &&
+        result.benchmark.TTFTPercent <= 100.0 &&
+        result.benchmark.ITLPercent >= 0.0 &&
+        result.benchmark.ITLPercent <= 100.0,
+        "SLA pass percentage is invalid");
     if(result.benchmark.BusyTime > 0) {
         require(near(result.benchmark.PrefillPercent,
                 100.0 * result.benchmark.PrefillTime /
                     result.benchmark.BusyTime),
             "benchmark prefill percentage is wrong");
     }
-    require(result.benchmark.TTFT.Samples == scheduled.size() &&
-        result.benchmark.Latency.Samples == scheduled.size(),
+    require(result.benchmark.TTFT.Samples == expectedCompleted &&
+        result.benchmark.Latency.Samples == expectedCompleted &&
+        result.benchmark.ITL.Samples == expectedItlSamples &&
+        result.benchmark.DecodeWait.Samples == expectedItlSamples,
         "benchmark sample count is wrong");
 }
 
@@ -235,6 +285,128 @@ void testOneBatchMatchesNoBatch() {
     std::cout << "[PASS] queue-batch MaxBatch=1 differential\n";
 }
 
+void testOnePrefillReservesDecodeSlot() {
+    const Config cfg = makeConfig(4, 1.0, 0.1);
+    std::vector<Request> requests {
+        makeRequest(1, 0.0, 1, 3),
+        makeRequest(2, 0.0, 1, 3),
+        makeRequest(3, 0.0, 1, 3),
+        makeRequest(4, 0.0, 1, 3),
+    };
+    const std::vector<Request> original = requests;
+
+    OnePrefill scheduler;
+    const Result result = scheduler.run(requests, cfg);
+    checkCompletedWorkload(original, requests, result, cfg);
+
+    require(maxActiveBatch(result) <= 3,
+        "one-prefill scheduler decoded into the reserved slot");
+    require(result.Steps.front().PrefillTokens > 0,
+        "one-prefill scheduler made no prefill progress with a full queue");
+
+    std::cout << "[PASS] one-prefill reserves a decode slot\n";
+}
+
+void testOnePrefillMaxBatchOne() {
+    const Config cfg = makeConfig(1, 1.0, 0.0);
+    const std::vector<Request> input = oneBatchFixture();
+    std::vector<Request> requests = input;
+
+    OnePrefill scheduler;
+    const Result result = scheduler.run(requests, cfg);
+    checkCompletedWorkload(input, requests, result, cfg);
+
+    std::cout << "[PASS] one-prefill MaxBatch=1 fallback\n";
+}
+
+void testOnePrefillRejectsInfeasibleTTFT() {
+    const Config cfg = makeConfig(4, 1.0, 0.1, 50.0, 1000.0,
+        64, 1000, 10);
+    std::vector<Request> requests {
+        makeRequest(1, 0.0, 20, 2),
+        makeRequest(2, 0.0, 300, 2),
+    };
+    const std::vector<Request> original = requests;
+
+    OnePrefill scheduler;
+    const Result result = scheduler.run(requests, cfg);
+    checkCompletedWorkload(original, requests, result, cfg);
+
+    require(findById(requests, 1).Stat == ReqStat::Finished,
+        "feasible request was rejected");
+    require(findById(requests, 2).Stat == ReqStat::Rejected,
+        "infeasible request was not rejected");
+    require(result.completed == 1 && result.rejected == 1,
+        "one-prefill rejection counts are wrong");
+
+    std::cout << "[PASS] one-prefill rejects infeasible TTFT\n";
+}
+
+void testOnePrefillUsesSlackPriority() {
+    const Config cfg = makeConfig(4, 1.0, 0.1, 100.0, 1000.0,
+        64, 1000, 10);
+    std::vector<Request> requests {
+        makeRequest(1, 0.0, 20, 2),
+        makeRequest(2, 0.0, 300, 2),
+    };
+    const std::vector<Request> original = requests;
+
+    OnePrefill scheduler;
+    const Result result = scheduler.run(requests, cfg);
+    checkCompletedWorkload(original, requests, result, cfg);
+
+    require(findById(requests, 2).FirstToken <
+        findById(requests, 1).FirstToken,
+        "one-prefill did not prioritize the smaller slack");
+
+    std::cout << "[PASS] one-prefill uses slack priority\n";
+}
+
+void testOnePrefillPinsSelectedRequest() {
+    const Config cfg = makeConfig(4, 1.0, 0.1, 1000.0, 1000.0,
+        64, 1000, 10);
+    std::vector<Request> requests {
+        makeRequest(1, 0.0, 30, 2),
+        makeRequest(2, 0.5, 10, 2),
+    };
+    const std::vector<Request> original = requests;
+
+    OnePrefill scheduler;
+    const Result result = scheduler.run(requests, cfg);
+    checkCompletedWorkload(original, requests, result, cfg);
+
+    require(findById(requests, 1).FirstToken <
+        findById(requests, 2).FirstToken,
+        "one-prefill switched away from the selected request");
+
+    std::cout << "[PASS] one-prefill pins the selected request\n";
+}
+
+void testOnePrefillWaitingBackpressure() {
+    Config cfg = makeConfig(2, 1.0, 0.1, 1000.0, 1000.0,
+        64, 1000, 100);
+    cfg.MaxWaitingRequests = 0;
+    std::vector<Request> requests {
+        makeRequest(1, 0.0, 1, 10),
+        makeRequest(2, 0.0, 1, 2),
+        makeRequest(3, 0.0, 1, 2),
+    };
+    const std::vector<Request> original = requests;
+
+    OnePrefill scheduler;
+    const Result result = scheduler.run(requests, cfg);
+    checkCompletedWorkload(original, requests, result, cfg);
+
+    require(findById(requests, 2).FirstToken >
+        findById(requests, 1).FirstToken,
+        "waiting backpressure did not pause new prefill");
+    require(findById(requests, 2).DecodeStart >
+        findById(requests, 2).FirstToken,
+        "decode wait was not recorded");
+
+    std::cout << "[PASS] one-prefill waiting backpressure\n";
+}
+
 void testMaxTokenOneDoesNotDecode() {
     const Config cfg = makeConfig(8, 2.0, 0.25);
     std::vector<Request> requests {
@@ -312,6 +484,29 @@ void testKvDecodeCost() {
         "KV benchmark accounting is wrong");
 
     std::cout << "[PASS] KV decode time is linear in block count\n";
+}
+
+void testCachedPrefixReducesPrefill() {
+    const Config cfg = makeConfig(1, 2.0, 0.1, 1000.0, 1000.0,
+        4, 100, 100);
+    std::vector<Request> requests {
+        makeRequest(1, 0.0, 8, 2, 4),
+    };
+    const std::vector<Request> original = requests;
+
+    QueueBatch scheduler;
+    const Result result = scheduler.run(requests, cfg);
+    checkCompletedWorkload(original, requests, result, cfg);
+
+    require(near(result.Steps[0].PrefillTokens, 4) &&
+        near(result.Steps[0].PrefillTime, 0.4) &&
+        result.Steps[0].ResidentKvBlocks == 2,
+        "cached prefix did not reduce prefill work");
+    require(near(result.benchmark.PrefillTime, 0.4) &&
+        near(result.Steps[0].Times, 0.4),
+        "cached prefill accounting is wrong");
+
+    std::cout << "[PASS] cached prefix reduces prefill work\n";
 }
 
 void testBlockAccounting() {
@@ -457,14 +652,20 @@ void testRandomizedInvariants() {
         const std::vector<Request> input = generateRandomWorkload(100, seed);
         std::vector<Request> firstRequests = input;
         std::vector<Request> secondRequests = input;
+        std::vector<Request> onePrefillRequests = input;
 
         QueueBatch firstScheduler;
         QueueBatch secondScheduler;
+        OnePrefill onePrefillScheduler;
         const Result firstResult = firstScheduler.run(firstRequests, cfg);
         const Result secondResult = secondScheduler.run(secondRequests, cfg);
+        const Result onePrefillResult =
+            onePrefillScheduler.run(onePrefillRequests, cfg);
         try {
             checkCompletedWorkload(input, firstRequests, firstResult, cfg);
             checkCompletedWorkload(input, secondRequests, secondResult, cfg);
+            checkCompletedWorkload(input, onePrefillRequests,
+                onePrefillResult, cfg);
         } catch(const std::exception &error) {
             throw std::runtime_error("seed " + std::to_string(seed) +
                 ": " + error.what());
@@ -474,7 +675,7 @@ void testRandomizedInvariants() {
             "queue-batch result is not deterministic");
     }
 
-    std::cout << "[PASS] queue-batch randomized invariants (50 seeds x 100)\n";
+    std::cout << "[PASS] batching randomized invariants (50 seeds x 100)\n";
 }
 
 } // namespace
@@ -483,9 +684,16 @@ int main() {
     try {
         testBatchTimelineAndFifo();
         testOneBatchMatchesNoBatch();
+        testOnePrefillReservesDecodeSlot();
+        testOnePrefillMaxBatchOne();
+        testOnePrefillRejectsInfeasibleTTFT();
+        testOnePrefillUsesSlackPriority();
+        testOnePrefillPinsSelectedRequest();
+        testOnePrefillWaitingBackpressure();
         testMaxTokenOneDoesNotDecode();
         testZeroToken();
         testKvDecodeCost();
+        testCachedPrefixReducesPrefill();
         testBlockAccounting();
         testChunkedPrefill();
         testKvCapacityAndRejection();
